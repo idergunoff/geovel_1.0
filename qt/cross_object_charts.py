@@ -157,6 +157,37 @@ def plot_class_recalls(figure, result, titles, *, label_width=None):
     legend.outline.set_visible(False)
 
 
+def well_map_margin(dx, dy):
+    return max(1, 0.1 * max(dx, dy))
+
+
+def _label_contours(axis, labels):
+    occupied = []
+    figure = axis.figure
+    scale = figure.dpi / 72
+    axis.apply_aspect()
+    transform = axis.transData
+    offsets = [(0, 0)]
+    for distance in (14, 27, 40):
+        offsets.extend((x * distance, y * distance) for x, y in (
+            (1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (-1, 1), (-1, -1), (1, -1),
+        ))
+    for center, label, color in labels:
+        position = transform.transform(center) / scale
+        half_width = 3.6 * len(label) + 3
+        for offset in offsets:
+            x, y = position + offset
+            if all(abs(x - cx) > half_width + width or abs(y - cy) > 16 for cx, cy, width in occupied):
+                break
+        occupied.append((x, y, half_width))
+        axis.annotate(
+            label, center, xytext=offset, textcoords='offset points', ha='center', va='center',
+            color=TEXT, fontsize=9, weight='bold', zorder=5,
+            bbox=dict(facecolor='white', edgecolor=color, boxstyle='round,pad=0.18'),
+            arrowprops=dict(arrowstyle='-', color=TEXT, linewidth=0.7) if offset != (0, 0) else None,
+        )
+
+
 def plot_well_map(figure, result, titles, locations, *, classification, axis_max=None, map_labels=None):
     axis = _axes(figure)
     if locations is None or locations.empty:
@@ -173,6 +204,7 @@ def plot_well_map(figure, result, titles, locations, *, classification, axis_max
     norm = Normalize(0, 1 if classification else (axis_max or max(scores, default=0) or 1))
     annotations = {}
     statuses = {}
+    contour_labels = []
     for object_id, group in groups:
         points = group[['x', 'y']].drop_duplicates().to_numpy()
         row = rows[object_id]
@@ -184,34 +216,42 @@ def plot_well_map(figure, result, titles, locations, *, classification, axis_max
         else:
             color = face = cmap(norm(row.score))
             detail = f'{_metric(classification)} {format_score(row.score, classification)}'
+        outline = None
         if len(points) >= 3:
             try:
                 outline = points[ConvexHull(points).vertices]
             except QhullError:
                 pass
-            else:
+        if map_labels is not None:
+            if outline is not None:
+                axis.fill(outline[:, 0], outline[:, 1], facecolor=face, edgecolor=TEXT if row.score is not None else color,
+                          linewidth=0.9, linestyle='-' if row.score is not None else '--')
+            elif len(points) >= 2:
+                # Collinear wells describe the extent of the object along a line.
+                direction = np.ptp(points, axis=0).argmax()
+                ends = points[[points[:, direction].argmin(), points[:, direction].argmax()]]
+                axis.plot(ends[:, 0], ends[:, 1], color=color, linewidth=2.2,
+                          linestyle='-' if row.score is not None else '--')
+            contour_labels.append((points.mean(axis=0), map_labels[object_id], color))
+        else:
+            if outline is not None:
                 axis.fill(outline[:, 0], outline[:, 1], facecolor=color, alpha=0.12,
                           edgecolor=color, linewidth=1)
-        artist = axis.scatter(points[:, 0], points[:, 1], s=30, facecolors=face,
-                              edgecolors=color, linewidths=1.2, picker=6)
-        title = titles[object_id]
-        annotations[artist] = f'{title}\n{detail}\nКоординаты у {len(group)} из {row.wells} скв.'
-        if map_labels is not None:
-            center = points.mean(axis=0)
-            axis.annotate(map_labels[object_id], center, xytext=(4, 6), textcoords='offset points',
-                          color=TEXT, fontsize=9, weight='bold', zorder=5,
-                          bbox=dict(facecolor='white', edgecolor=color, boxstyle='round,pad=0.18'))
-        elif len(groups) <= 10:
-            center = points.mean(axis=0)
-            axis.annotate(_object_label(row, titles, 22), center,
-                          xytext=(4, 6), textcoords='offset points', color=TEXT, fontsize=8)
+            artist = axis.scatter(points[:, 0], points[:, 1], s=30, facecolors=face,
+                                  edgecolors=color, linewidths=1.2, picker=6)
+            title = titles[object_id]
+            annotations[artist] = f'{title}\n{detail}\nКоординаты у {len(group)} из {row.wells} скв.'
+            if len(groups) <= 10:
+                center = points.mean(axis=0)
+                axis.annotate(_object_label(row, titles, 22), center,
+                              xytext=(4, 6), textcoords='offset points', color=TEXT, fontsize=8)
     if scores:
         legend = figure.colorbar(ScalarMappable(norm=norm, cmap=cmap), ax=axis,
                                  format=PercentFormatter(1) if classification else None)
         legend.set_label(_metric(classification))
         legend.outline.set_visible(False)
     if statuses:
-        handles = [Line2D([], [], color=color, marker='o', markerfacecolor='none',
+        handles = [Line2D([], [], color=color, marker='s' if map_labels is not None else 'o', markerfacecolor='none',
                           linestyle='none', label=status) for status, color in statuses.items()]
         axis.legend(handles=handles, loc='lower left', frameon=True, framealpha=0.96, labelcolor=TEXT)
     axis.set(xlabel='X, м', ylabel='Y, м')
@@ -220,8 +260,10 @@ def plot_well_map(figure, result, titles, locations, *, classification, axis_max
     axis.set_aspect('equal', adjustable='box')
     points = locations[['x', 'y']].to_numpy()
     lower, upper = points.min(axis=0), points.max(axis=0)
-    margin = max(1, 0.1 * (upper - lower).max())
+    margin = well_map_margin(*(upper - lower))
     axis.set(xlim=(lower[0] - margin, upper[0] + margin), ylim=(lower[1] - margin, upper[1] + margin))
+    if contour_labels:
+        _label_contours(axis, contour_labels)
     return annotations
 
 

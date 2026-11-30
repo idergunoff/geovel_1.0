@@ -4,7 +4,7 @@ from pathlib import Path
 from PyQt5 import QtCore, QtGui, QtWidgets
 
 from app_settings import save_file_in_window
-from cov_report_export import GRAPH_TITLES, REPORT_SIZES, build_report_figure, plan_report, save_report
+from cov_report_export import DPI, GRAPH_TITLES, REPORT_SIZES, build_report_figure, plan_report, save_report
 from qt.work_windows import confirm_in_window
 
 
@@ -22,6 +22,7 @@ class CrossObjectExportDialog(QtWidgets.QDialog):
         self.classification = classification
         self.uses_saved_predictions = uses_saved_predictions
         self._plan = None
+        self._preview_size = None
 
         layout = QtWidgets.QVBoxLayout(self)
         content = QtWidgets.QHBoxLayout()
@@ -83,18 +84,26 @@ class CrossObjectExportDialog(QtWidgets.QDialog):
         self.size_selector = QtWidgets.QComboBox()
         for size in REPORT_SIZES:
             self.size_selector.addItem(size.label, size)
-        output_layout.addRow('Размер', self.size_selector)
+        output_layout.addRow('Ширина рисунка', self.size_selector)
         self.file_format = QtWidgets.QComboBox()
-        self.file_format.addItem('PNG · 300 dpi', 'png')
+        self.file_format.addItem('PNG', 'png')
         self.file_format.addItem('PDF · один файл', 'pdf')
         output_layout.addRow('Формат', self.file_format)
+        self.resolution = QtWidgets.QComboBox()
+        for dpi in (150, DPI, 450, 600):
+            self.resolution.addItem(f'{dpi} dpi', dpi)
+        self.resolution.setCurrentIndex(self.resolution.findData(DPI))
+        self.resolution.setToolTip('Для детальной карты или печати выберите большее разрешение PNG.')
+        output_layout.addRow('Разрешение PNG', self.resolution)
         column.addWidget(output)
 
         preview = QtWidgets.QVBoxLayout()
         content.addLayout(preview, stretch=1)
-        self.page_selector = QtWidgets.QComboBox()
-        self.page_selector.setToolTip('Выберите рисунок для предпросмотра.')
-        preview.addWidget(self.page_selector)
+        self.figure_selector = QtWidgets.QComboBox()
+        self.figure_selector.setToolTip('Выберите рисунок для предпросмотра.')
+        preview.addWidget(self.figure_selector)
+        self.dimensions = QtWidgets.QLabel()
+        preview.addWidget(self.dimensions)
         scroll = QtWidgets.QScrollArea()
         scroll.setAlignment(QtCore.Qt.AlignCenter)
         self.image = QtWidgets.QLabel()
@@ -123,7 +132,8 @@ class CrossObjectExportDialog(QtWidgets.QDialog):
         self.objects.itemChanged.connect(self._schedule_refresh)
         self.size_selector.currentIndexChanged.connect(self._schedule_refresh)
         self.file_format.currentIndexChanged.connect(self._update_status)
-        self.page_selector.currentIndexChanged.connect(self._draw_preview)
+        self.resolution.currentIndexChanged.connect(self._update_dimensions)
+        self.figure_selector.currentIndexChanged.connect(self._draw_preview)
         self._refresh()
 
     def _items(self):
@@ -149,60 +159,78 @@ class CrossObjectExportDialog(QtWidgets.QDialog):
         self._timer.start()
 
     def _refresh(self):
-        current_page = self.page_selector.currentData()
-        size = self.size_selector.currentData()
+        current_chart = self.figure_selector.currentData()
         self._plan = plan_report(
             self.result, self.locations, [kind for kind, button in self.charts.items() if button.isChecked()],
             [item.data(QtCore.Qt.UserRole) for item in self._items() if item.checkState() == QtCore.Qt.Checked],
-            self.minimum.value(), size,
+            self.minimum.value(),
         )
         self.selection_summary.setText(
             f'Выбрано {len(self._plan.selected)} из {len(self.result.objects)} объектов'
         )
-        with QtCore.QSignalBlocker(self.page_selector):
-            self.page_selector.clear()
-            for index, page in enumerate(self._plan.pages):
-                self.page_selector.addItem(page.caption, page)
-                if current_page and (current_page.kind, current_page.number) == (page.kind, page.number):
-                    self.page_selector.setCurrentIndex(index)
-        self.save_button.setEnabled(bool(self._plan.pages))
+        with QtCore.QSignalBlocker(self.figure_selector):
+            self.figure_selector.clear()
+            for index, chart in enumerate(self._plan.figures):
+                self.figure_selector.addItem(chart.caption, chart)
+                if current_chart and current_chart.kind == chart.kind:
+                    self.figure_selector.setCurrentIndex(index)
+        self.save_button.setEnabled(bool(self._plan.figures))
         self._update_status()
         self._draw_preview()
 
     def _update_status(self):
+        png = self.file_format.currentData() == 'png'
+        self.resolution.setEnabled(png)
+        self._update_dimensions()
         if self._plan is None:
             return
         if self._plan.unavailable:
             names = ', '.join(GRAPH_TITLES[kind] for kind in self._plan.unavailable)
             self.status.setText(f'Нет данных для выбранных рисунков · {names}')
-        elif len(self._plan.pages) > 1 and self.file_format.currentData() == 'png':
-            self.status.setText(f'В отдельную папку будут сохранены {len(self._plan.pages)} рисунков PNG.')
+        elif len(self._plan.figures) > 1 and png:
+            self.status.setText(f'В отдельную папку будут сохранены {len(self._plan.figures)} рисунков PNG.')
         else:
             self.status.clear()
 
-    def _build_figure(self, page):
+    def _update_dimensions(self):
+        if self._preview_size is None:
+            self.dimensions.clear()
+            return
+        width, height = self._preview_size
+        text = f'{width * 2.54:.1f} × {height * 2.54:.1f} см'
+        if self.file_format.currentData() == 'png':
+            dpi = self.resolution.currentData()
+            text += f' · {int(width * dpi)} × {int(height * dpi)} px'
+        self.dimensions.setText(text)
+
+    def _build_figure(self, chart):
         return build_report_figure(
-            self.result, self.titles, self.locations, self._plan, page, self.size_selector.currentData(),
+            self.result, self.titles, self.locations, self._plan, chart, self.size_selector.currentData(),
             classification=self.classification, model_name=self.model_name, minimum_wells=self.minimum.value(),
             uses_saved_predictions=self.uses_saved_predictions,
         )
 
     def _draw_preview(self):
-        page = self.page_selector.currentData()
-        if page is None:
+        chart = self.figure_selector.currentData()
+        if chart is None:
+            self._preview_size = None
+            self._update_dimensions()
             self.image.setText('Выберите рисунки и объекты с данными')
             self.image.adjustSize()
             return
+        figure = self._build_figure(chart)
+        self._preview_size = figure.get_size_inches()
+        self._update_dimensions()
         buffer = BytesIO()
-        self._build_figure(page).savefig(buffer, format='png', dpi=100, facecolor='white')
+        figure.savefig(buffer, format='png', dpi=min(100, 16000 / max(self._preview_size)), facecolor='white')
         pixmap = QtGui.QPixmap()
         pixmap.loadFromData(buffer.getvalue(), 'PNG')
         self.image.setPixmap(pixmap)
-        self.image.adjustSize()
+        self.image.resize(pixmap.size())
 
     def _save(self):
         file_format = self.file_format.currentData()
-        if file_format == 'png' and len(self._plan.pages) > 1:
+        if file_format == 'png' and len(self._plan.figures) > 1:
             chosen = QtWidgets.QFileDialog.getExistingDirectory(self, 'Папка для рисунков COV')
             if not chosen:
                 return
@@ -221,7 +249,8 @@ class CrossObjectExportDialog(QtWidgets.QDialog):
 
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
         try:
-            output = save_report(path, file_format, self._plan.pages, self._build_figure)
+            output = save_report(path, file_format, self._plan.figures, self._build_figure,
+                                 dpi=self.resolution.currentData())
         except (ValueError, OSError, RuntimeError) as error:
             QtWidgets.QMessageBox.warning(self, 'Сохранение COV', str(error))
         else:
