@@ -2427,7 +2427,7 @@ def train_regression_model():
             return
 
         features = data_train[list_param_reg].to_numpy(dtype=float)
-        samples, titles = get_cross_object_samples(data_train['prof_well_index'], MarkupReg, analysis_id)
+        samples, titles, well_locations = get_cross_object_samples(data_train['prof_well_index'], MarkupReg, analysis_id)
         model_name = (
             ui_r.buttonGroup_stack_vote.checkedButton().text() if ui_r.checkBox_stack_vote.isChecked()
             else ui_r.buttonGroup.checkedButton().text()
@@ -2451,7 +2451,7 @@ def train_regression_model():
             on_object_complete=cross_object_info_progress(set_info, ui.info, classification=False),
         )
         show_work_window(CrossObjectReport(
-            result, model_name, classification=False, parent=Regressor,
+            result, model_name, classification=False, well_locations=well_locations, parent=Regressor,
             uses_saved_predictions=any(name.startswith('model_') for name in list_param_reg),
         ))
 

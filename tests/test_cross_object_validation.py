@@ -83,6 +83,10 @@ def test_shared_wells_are_excluded_from_training_and_failed_folds_show_coverage(
     assert result.rows_without_object == result.rows_without_well == 1
     assert not result.objects[1].checked
     assert 'Пример ошибки' in result.objects[1].note
+    predictions = result.regression_predictions
+    np.testing.assert_array_equal(predictions.object_ids, [1, 1, 3])
+    np.testing.assert_array_equal(predictions.actual, [0, 0, 0])
+    np.testing.assert_array_equal(predictions.predicted, [1, 3, 5])
 
 
 def test_missing_training_class_and_filter_are_reported():
