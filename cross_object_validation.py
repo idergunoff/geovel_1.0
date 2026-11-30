@@ -2,6 +2,7 @@
 
 import logging
 from dataclasses import dataclass
+from time import perf_counter
 
 import numpy as np
 import pandas as pd
@@ -64,9 +65,13 @@ def _classification_metrics(actual, wells, labels, predicted=None):
 
 def evaluate_cross_object(
     X, y, samples, object_titles, predict_fold, *,
-    labels=None, minimum_well_share=0, progress=None,
+    labels=None, minimum_well_share=0, progress=None, on_object_complete=None,
 ):
-    """Call predict_fold with training and test row positions. A null well ID marks training-only data."""
+    """Call predict_fold with training and test row positions.
+
+    A null well ID marks training-only data. on_object_complete receives the
+    fold number, total, final object result, and time spent in seconds.
+    """
     y = np.asarray(y)
     groups = samples['object_id'].to_numpy(dtype=np.int64, na_value=0)
     wells = samples['well_id'].to_numpy(dtype=np.int64, na_value=0)
@@ -103,52 +108,57 @@ def evaluate_cross_object(
         if progress is not None:
             progress(number, len(object_ids), row.title)
 
-        if classification:
-            _, row.classes = _classification_metrics(y[test], wells[test], labels)
-        if not row.wells:
-            row.note = 'Нет измерений по скважинам'
-            continue
-        if row.wells / total_wells < minimum_well_share:
-            row.note = 'Пропущен по порогу доли скважин'
-            continue
-        # A well can be linked to profiles on several objects.
-        train = train[~np.isin(wells[train], test_wells)]
-        if not train.size:
-            row.note = 'Нет данных для обучения после исключения объекта и его скважин'
-            continue
-        if classification:
-            train_labels = set(y[train])
-            missing = [str(label) for label in pd.unique(y[test]) if label not in train_labels]
-            if missing:
-                row.note = 'В обучении отсутствуют классы ' + ', '.join(missing)
-                continue
-            if len(train_labels) < 2:
-                row.note = 'В обучении только один класс'
-                continue
-
+        started = perf_counter()
         try:
-            predicted = np.asarray(predict_fold(X, y, train, test)).reshape(-1)
-            if len(predicted) != len(test):
-                raise ValueError('Число прогнозов не совпадает с числом проверяемых измерений.')
             if classification:
-                if not np.all(np.isin(predicted, labels)):
-                    raise ValueError('Модель вернула неизвестные метки классов.')
-            else:
-                predicted = predicted.astype(float)
-                if not np.isfinite(predicted).all() or not np.isfinite(y[test]).all():
-                    raise ValueError('Обнаружены неконечные значения в прогнозах или цели.')
-        except Exception as error:
-            LOGGER.exception('Cross-object validation failed for object %s', object_id)
-            row.note = f'Ошибка фолда · {error or type(error).__name__}'
-            continue
+                _, row.classes = _classification_metrics(y[test], wells[test], labels)
+            if not row.wells:
+                row.note = 'Нет измерений по скважинам'
+                continue
+            if row.wells / total_wells < minimum_well_share:
+                row.note = 'Пропущен по порогу доли скважин'
+                continue
+            # A well can be linked to profiles on several objects.
+            train = train[~np.isin(wells[train], test_wells)]
+            if not train.size:
+                row.note = 'Нет данных для обучения после исключения объекта и его скважин'
+                continue
+            if classification:
+                train_labels = set(y[train])
+                missing = [str(label) for label in pd.unique(y[test]) if label not in train_labels]
+                if missing:
+                    row.note = 'В обучении отсутствуют классы ' + ', '.join(missing)
+                    continue
+                if len(train_labels) < 2:
+                    row.note = 'В обучении только один класс'
+                    continue
 
-        row.checked = True
-        if classification:
-            row.score, row.classes = _classification_metrics(y[test], wells[test], labels, predicted)
-        else:
-            row.score = float(np.average(np.abs(y[test] - predicted), weights=_weights(wells[test])))
-        test_positions.append(test)
-        predictions.append(predicted)
+            try:
+                predicted = np.asarray(predict_fold(X, y, train, test)).reshape(-1)
+                if len(predicted) != len(test):
+                    raise ValueError('Число прогнозов не совпадает с числом проверяемых измерений.')
+                if classification:
+                    if not np.all(np.isin(predicted, labels)):
+                        raise ValueError('Модель вернула неизвестные метки классов.')
+                else:
+                    predicted = predicted.astype(float)
+                    if not np.isfinite(predicted).all() or not np.isfinite(y[test]).all():
+                        raise ValueError('Обнаружены неконечные значения в прогнозах или цели.')
+            except Exception as error:
+                LOGGER.exception('Cross-object validation failed for object %s', object_id)
+                row.note = f'Ошибка фолда · {error or type(error).__name__}'
+                continue
+
+            row.checked = True
+            if classification:
+                row.score, row.classes = _classification_metrics(y[test], wells[test], labels, predicted)
+            else:
+                row.score = float(np.average(np.abs(y[test] - predicted), weights=_weights(wells[test])))
+            test_positions.append(test)
+            predictions.append(predicted)
+        finally:
+            if on_object_complete is not None and (row.checked or row.note):
+                on_object_complete(number, len(object_ids), row, perf_counter() - started)
 
     tested = np.concatenate(test_positions) if test_positions else np.empty(0, dtype=int)
     score, classes = None, ()

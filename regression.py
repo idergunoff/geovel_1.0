@@ -20,7 +20,7 @@ from krige import draw_map
 from random_param_reg import push_random_param_reg
 from feature_selection import *
 from qt.regression_target_wizard import RegressionTargetWizard, WizardCandidate
-from qt.cross_object_report import CrossObjectReport
+from qt.cross_object_report import CrossObjectReport, cross_object_info_progress
 
 _regression_target_check_dialog = None
 
@@ -2448,6 +2448,7 @@ def train_regression_model():
         result = evaluate_cross_object(
             features, data_train['target_value'].to_numpy(), samples, titles, predict_fold,
             minimum_well_share=minimum, progress=progress,
+            on_object_complete=cross_object_info_progress(set_info, ui.info, classification=False),
         )
         show_work_window(CrossObjectReport(
             result, model_name, classification=False, parent=Regressor,
