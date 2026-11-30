@@ -33,8 +33,20 @@ from cluster import *
 from ml_clutter_experiment import MLClutterExperimentWindow
 from unite_objects import open_unite_objects_dialog
 from qt.core_description_import import open_core_description_import
+from qt.cov_research_window import cov_controller
 
 MainWindow.show()
+
+
+def show_cov_research():
+    try:
+        cov_controller(MainWindow, set_info, ui.info).show_window()
+    except OSError as error:
+        QtWidgets.QMessageBox.warning(MainWindow, 'Исследования COV', str(error))
+
+
+cov_action = MainWindow.menuBar().addAction('Исследования COV')
+cov_action.triggered.connect(show_cov_research)
 
 m_width, m_height = get_width_height_monitor()
 MainWindow.resize(m_width - 100, m_height - 200)

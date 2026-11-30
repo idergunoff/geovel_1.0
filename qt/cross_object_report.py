@@ -57,12 +57,15 @@ class _ChartToolbar(NavigationToolbar2QT):
 class CrossObjectReport(QtWidgets.QDialog):
     def __init__(
         self, result, model_name, *, classification, well_locations=None, uses_saved_predictions=False, parent=None,
+        saved_at=None,
     ):
         super().__init__(parent)
         self.setWindowTitle(f'Проверка по объектам · {model_name}')
         self.resize(980, 680)
         layout = QtWidgets.QVBoxLayout(self)
         layout.addWidget(self._summary(result, classification))
+        if saved_at is not None:
+            layout.addWidget(QtWidgets.QLabel(f'Сохранённый расчёт · {saved_at}'))
         if classification and result.wells_checked:
             if result.score is None:
                 detail = 'Для общего итога нужны прогнозы по всем классам.'

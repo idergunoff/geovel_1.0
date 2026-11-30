@@ -339,6 +339,29 @@ def get_cross_object_samples(sample_keys, markup_model, analysis_id):
     return samples, object_titles, pd.DataFrame(locations, columns=['object_id', 'well_id', 'x', 'y'])
 
 
+def prepare_cov_research(data, features, target, markup_model, analysis_id, title, form, *, labels=None):
+    from cov_research import Research as CovResearch
+    from training_pipelines import capture_cov_settings
+
+    if data.empty or not features:
+        raise ValueError('Для исследования нужны размеченные данные и признаки.')
+    if 'prof_well_index' not in data:
+        raise ValueError('Для проверки нужна разметка с привязкой к объектам.')
+    classification = labels is not None
+    controls, model, description = capture_cov_settings(form, classification, len(features))
+    keys = data['prof_well_index']
+    samples, titles, locations = get_cross_object_samples(keys, markup_model, analysis_id)
+    if not titles:
+        raise ValueError('В выборке нет данных, привязанных к объектам.')
+    spatial = get_profile_spatial_coordinates(data) if controls.get('doubleSpinBox_lgbm_spatial_loss', 0) else None
+    minimum = form.spinBox_cov_percent.value() / 100 if form.checkBox_cov_percent.isChecked() else 0
+    return CovResearch(
+        str(analysis_id), title, model, classification, controls, tuple(labels or ()), minimum, tuple(features),
+        data[features].to_numpy(dtype=float, copy=True), data[target].to_numpy(copy=True),
+        samples, titles, locations, keys.to_numpy(copy=True), spatial, description=description,
+    )
+
+
 def build_table_train_no_db(analisis: str, analisis_id: int, list_param: list) -> (pd.DataFrame, list):
 
     ui.progressBar.setMaximum(0)

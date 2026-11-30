@@ -1,23 +1,16 @@
 """Exercise the actual pipeline builder without importing the desktop application."""
-import ast
 import pickle
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import StratifiedKFold, cross_validate
-from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import PowerTransformer, StandardScaler
 
-ROOT = Path(__file__).resolve().parents[1]
+from training_pipelines import ClassifierPipeline
 
 
 def build_classifier(enabled, after=False, standard=False):
-    tree = ast.parse((ROOT / 'classification_func.py').read_text())
-    builder = next(node for node in ast.walk(tree)
-                   if isinstance(node, ast.FunctionDef) and node.name == 'build_pipeline')
-
     class Control:
         def __init__(self, checked=False):
             self.checked = checked
@@ -34,13 +27,12 @@ def build_classifier(enabled, after=False, standard=False):
     ui.checkBox_power_trans_after = Control(after)
     ui.checkBox_stdscaler = Control(standard)
     ui.buttonGroup = SimpleNamespace(checkedButton=lambda: SimpleNamespace(text=lambda: 'LR'))
-    scope = dict(ui_cls=ui, PowerTransformer=PowerTransformer, StandardScaler=StandardScaler, Pipeline=Pipeline,
-                 choice_model_classifier=lambda *_: (LogisticRegression(), 'LR'))
-    exec(compile(ast.Module(body=[builder], type_ignores=[]), '<pipeline builder>', 'exec'), scope)
+    builder = ClassifierPipeline(ui)
+    builder.choose = lambda *_, **__: (LogisticRegression(), 'LR')
     x = np.array([[-8., 0.], [-5., 1.], [-3., 2.], [-1., 0.],
                   [0., 3.], [2., 4.], [4., 1.], [8., 7.], [12., 10.], [20., 5.]])
     y = np.array([0] * 5 + [1] * 5)
-    _, _, _, pipe, text, _ = scope['build_pipeline'](y, x)
+    _, _, _, pipe, text, _ = builder.build(y, x)
     return pipe, text, x, y
 
 

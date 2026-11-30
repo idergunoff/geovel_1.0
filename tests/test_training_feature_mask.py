@@ -132,7 +132,9 @@ def test_training_and_validation_buttons_warn_without_crashing(qt_app, monkeypat
     """
     from PyQt5 import QtCore, QtWidgets
     from qt.classifier_form import Ui_ClassifierForm
+    from qt.cov_research_window import add_cov_enqueue_button
     from qt.regressor_form import Ui_RegressorForm
+    from training_pipelines import ClassifierPipeline, RegressionPipeline
     import app_settings
 
     record = SimpleNamespace(id=4, count_param=len(features), mask=json.dumps(features), mask_info='Тест')
@@ -148,6 +150,9 @@ def test_training_and_validation_buttons_warn_without_crashing(qt_app, monkeypat
     })
     scope = dict(
         ui=main_ui, get_MLP_id=lambda: 1, get_regmod_id=lambda: 1, get_regmod_title=lambda: 'Test',
+        get_mlp_title=lambda: 'Test', set_info=lambda *_: None,
+        ClassifierPipeline=ClassifierPipeline, RegressionPipeline=RegressionPipeline,
+        add_cov_enqueue_button=add_cov_enqueue_button,
         pd=pd, np=np, QtWidgets=QtWidgets, QtCore=QtCore, configure_l1_controls=configure_l1_controls,
         Ui_ClassifierForm=Ui_ClassifierForm, Ui_RegressorForm=Ui_RegressorForm,
         QListWidgetItem=QtWidgets.QListWidgetItem, TrainingFeatureMask=TrainingFeatureMask,
@@ -163,7 +168,7 @@ def test_training_and_validation_buttons_warn_without_crashing(qt_app, monkeypat
         assert mask_list.item(0).text().startswith('Недоступна:')
         mask_list.setCurrentRow(0)
         check.setChecked(True)
-        buttons = ['pushButton_calc', 'pushButton_cov', 'pushButton_cvw']
+        buttons = ['pushButton_calc', 'pushButton_cov', 'pushButton_cov_enqueue', 'pushButton_cvw']
         if kind == 'classification':
             buttons.append('pushButton_yellow_brick')
         for name in buttons:
@@ -244,10 +249,8 @@ def test_training_uses_selected_features_then_restores_full_sample(controls, kin
 @pytest.mark.parametrize('ensemble', ['Voting', 'Stacking'])
 def test_ensemble_pipeline_uses_current_feature_sample(ensemble):
     """Ensembles must receive the same selected columns as ordinary models."""
-    from sklearn.ensemble import StackingClassifier, VotingClassifier
     from sklearn.linear_model import LogisticRegression
-    from sklearn.pipeline import Pipeline
-    from sklearn.tree import DecisionTreeClassifier
+    from training_pipelines import ClassifierPipeline
 
     class Controls:
         def __getattr__(self, name):
@@ -258,20 +261,15 @@ def test_ensemble_pipeline_uses_current_feature_sample(ensemble):
     ui.buttonGroup_stack_vote = SimpleNamespace(checkedButton=lambda: SimpleNamespace(text=lambda: ensemble))
     received = []
 
-    def choose(_name, sample):
+    def choose(_name, sample, **_):
         received.append(sample)
         return LogisticRegression(), 'LR'
 
-    scope = dict(ui_cls=ui, Pipeline=Pipeline, DecisionTreeClassifier=DecisionTreeClassifier,
-                 VotingClassifier=VotingClassifier, StackingClassifier=StackingClassifier,
-                 choice_model_classifier=choose)
-    tree = ast.parse((ROOT / 'classification_func.py').read_text(encoding='utf-8'))
-    functions = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
-                 and node.name in ('build_pipeline', 'build_stacking_voting_model')]
-    exec(compile(ast.Module(body=functions, type_ignores=[]), 'classification_func.py', 'exec'), scope)
+    builder = ClassifierPipeline(ui)
+    builder.choose = choose
     sample = np.arange(20, dtype=float).reshape(-1, 1)
     target = np.tile([0, 1], 10)
-    _, _, _, pipe, _, _ = scope['build_pipeline'](target, sample)
+    _, _, _, pipe, _, _ = builder.build(target, sample)
     assert received[0] is sample
     pipe.set_params(model__n_jobs=1)
     pipe.fit(sample, target)
