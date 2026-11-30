@@ -50,8 +50,10 @@ def test_shared_wells_are_excluded_from_training_and_failed_folds_show_coverage(
         'object_id': pd.array([1, 1, 2, 2, 3, 3, None], dtype='Int64'),
         'well_id': pd.array([10, 11, 10, 20, 30, None, 99], dtype='Int64'),
     })
+    events = []
 
     def predict_fold(X, y, train, test):
+        events.append(('fit', samples.object_id.iloc[test[0]]))
         assert 6 not in train
         assert set(samples.well_id.iloc[train].dropna()).isdisjoint(samples.well_id.iloc[test])
         assert 5 not in test
@@ -61,10 +63,20 @@ def test_shared_wells_are_excluded_from_training_and_failed_folds_show_coverage(
             assert 5 in train
         return X[test]
 
+    def on_object_complete(number, total, row, elapsed):
+        assert total == 3 and elapsed >= 0
+        events.append(('result', number, row.checked, row.score))
+
     result = evaluate_cross_object(
         np.array([1, 3, 99, 99, 5, 99, 99]), np.zeros(len(samples)), samples,
         {1: 'Одинаковые названия', 2: 'Одинаковые названия', 3: 'Восток'}, predict_fold,
+        on_object_complete=on_object_complete,
     )
+    assert events == [
+        ('fit', 1), ('result', 1, True, 2.0),
+        ('fit', 2), ('result', 2, False, None),
+        ('fit', 3), ('result', 3, True, 5.0),
+    ]
     assert result.score == pytest.approx(3.)
     assert result.wells_checked == 3
     assert result.wells_total == 4
@@ -76,13 +88,16 @@ def test_shared_wells_are_excluded_from_training_and_failed_folds_show_coverage(
 def test_missing_training_class_and_filter_are_reported():
     samples = pd.DataFrame({'object_id': [1, 1, 2, 3], 'well_id': [10, 11, 20, 30]})
     actual = np.array(['А', 'А', 'Б', 'Б'])
+    reported = []
     result = evaluate_cross_object(
         actual, actual, samples, {1: 'Первый', 2: 'Второй', 3: 'Третий'},
         lambda X, y, train, test: pytest.fail('No fold can be evaluated'),
         labels=['А', 'Б'], minimum_well_share=0.3,
+        on_object_complete=lambda number, total, row, elapsed: reported.append(row.note),
     )
 
     assert result.score is None
     assert result.wells_checked == 0
     assert 'отсутствуют классы А' in result.objects[0].note
     assert all('порог' in row.note for row in result.objects[1:])
+    assert reported == [row.note for row in result.objects]

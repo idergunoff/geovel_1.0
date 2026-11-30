@@ -21,7 +21,7 @@ from spatial_lgbm import (SpatialLGBMClassifier, build_lgbm_classifier, classifi
 from training_feature_mask import TrainingFeatureMask
 from geochem_preprocessing import ComponentSelector
 from qt.l1_controls import configure_l1_controls
-from qt.cross_object_report import CrossObjectReport
+from qt.cross_object_report import CrossObjectReport, cross_object_info_progress
 
 LOGGER = logging.getLogger(__name__)
 
@@ -537,6 +537,7 @@ def train_classifier(data_train: pd.DataFrame, list_param: list, list_param_save
         result = evaluate_cross_object(
             features, data_train[mark].to_numpy(), samples, titles, predict_fold,
             labels=labels, minimum_well_share=minimum, progress=progress,
+            on_object_complete=cross_object_info_progress(set_info, ui.info, classification=True),
         )
         show_work_window(CrossObjectReport(
             result, model_name, classification=True, parent=Classifier,
