@@ -10,6 +10,7 @@ import pandas as pd
 
 from cov_research import CovStore, Research
 from cov_worker import run_job
+from cross_object_validation import CrossObjectResult
 
 
 def research(classification=False):
@@ -137,3 +138,37 @@ def test_queue_recovers_a_lost_worker_and_keeps_its_checkpoint(tmp_path):
     assert recovered == job and new_token != token
     assert not store.pulse(job, token)
     np.testing.assert_array_equal(reopened.read_checkpoint(job, 1), original.target[:4])
+
+
+def test_removed_jobs_stay_out_of_queue_and_keep_saved_reports(tmp_path):
+    path = tmp_path / 'cov.sqlite'
+    store = CovStore(path)
+    original = research()
+    partial = store.add(original, ready=True)
+    _, token = store.claim()
+    assert not store.remove_from_queue(partial)
+    store.checkpoint(partial, token, 1, original.target[:4])
+    report = CrossObjectResult([], 0., 2, 6, 0, 0, ())
+    store.finish(partial, token, report, partial=True)
+
+    waiting = store.add(research(True), ready=True)
+    assert store.remove_from_queue(waiting)
+    assert store.remove_from_queue(partial)
+    assert not store.remove_from_queue(partial)
+
+    reopened = CovStore(path)
+    reopened.start_queue()
+    reopened.retry(waiting)
+    assert reopened.claim() is None
+    assert reopened.status(waiting) == 'removed'
+    assert reopened.report(partial)[1] == report
+
+    assert reopened.add(original) == partial
+    assert reopened.status(partial) == 'queued'
+    assert reopened.claim() is None
+    assert reopened.add(original, ready=True) == partial
+    running, token = reopened.claim()
+    assert running == partial
+    np.testing.assert_array_equal(reopened.read_checkpoint(partial, 1), original.target[:4])
+    reopened.finish(partial, token, report)
+    assert not reopened.remove_from_queue(partial)
