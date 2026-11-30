@@ -20,6 +20,7 @@ from qt.work_windows import show_work_window
 STATUS_NAMES = {
     'queued': 'В очереди', 'ready': 'Запланировано', 'running': 'Выполняется',
     'paused': 'Прервано', 'done': 'Готово', 'partial': 'Есть ошибки в объектах', 'failed': 'Ошибка',
+    'removed': 'Снято с очереди',
 }
 EVENT_PREFIX = b'GEOVEL_COV '
 
@@ -81,6 +82,16 @@ class CovController(QtCore.QObject):
         self.store.retry(job_id)
         self.poll()
 
+    def remove_from_queue(self, job_id):
+        try:
+            removed = self.store.remove_from_queue(job_id)
+        except sqlite3.Error as error:
+            self.notify(f'COV · {escape(str(error))}', 'red')
+            return
+        if not removed:
+            self.notify('COV · Очередь изменилась. Проверьте статус исследования.', 'darkorange')
+        self.poll()
+
     def repeat(self, job_id):
         try:
             self.store.repeat(job_id)
@@ -125,7 +136,10 @@ class CovController(QtCore.QObject):
             except Exception as error:
                 self.notify(f'COV · {escape(str(error))}', 'red')
                 continue
-            if self.store.status(job_id) == 'done':
+            status = self.store.status(job_id)
+            if status == 'removed':
+                continue
+            if status == 'done':
                 self.notify('COV · Найден сохранённый результат.', 'green')
                 if immediate:
                     self.open_report(job_id)
@@ -160,9 +174,9 @@ class CovController(QtCore.QObject):
             self.batch_started = False
         for row in rows:
             job_id = row['id']
-            if job_id in self.open_when_ready and row['status'] in ('done', 'partial', 'failed', 'paused'):
+            if job_id in self.open_when_ready and row['status'] in ('done', 'partial', 'failed', 'paused', 'removed'):
                 self.open_when_ready.remove(job_id)
-                if row['has_result']:
+                if row['has_result'] and row['status'] != 'removed':
                     self.open_report(job_id)
         if rows != self._rows:
             self._rows = rows
@@ -240,20 +254,32 @@ class CovResearchWindow(QtWidgets.QDialog):
         layout = QtWidgets.QVBoxLayout(self)
         self.tabs = QtWidgets.QTabWidget()
         layout.addWidget(self.tabs)
+        self.remove_button = self._button(
+            'Удалить из очереди', lambda: self._act(self.queue_table, controller.remove_from_queue),
+        )
+        self.remove_button.setToolTip('Сохранённый отчёт останется в истории. Задание можно добавить снова.')
         self.queue_table = self._tab('Очередь', [
-            ('Запустить очередь', controller.start_queue),
-            ('Пауза после текущего', controller.pause_queue),
-            ('Продолжить выбранное', lambda: self._act(self.queue_table, controller.retry)),
+            self._button('Запустить очередь', controller.start_queue),
+            self._button('Пауза после текущего', controller.pause_queue),
+            self._button('Продолжить выбранное', lambda: self._act(self.queue_table, controller.retry)),
+            self.remove_button,
         ])
+        self.queue_table.itemSelectionChanged.connect(self._update_remove_button)
         self.history_table = self._tab('История', [
-            ('Открыть отчёт', lambda: self._act(self.history_table, controller.open_report)),
-            ('Пересчитать', lambda: self._act(self.history_table, controller.repeat)),
+            self._button('Открыть отчёт', lambda: self._act(self.history_table, controller.open_report)),
+            self._button('Пересчитать', lambda: self._act(self.history_table, controller.repeat)),
         ])
         self.history_table.cellDoubleClicked.connect(
             lambda *_: self._act(self.history_table, controller.open_report)
         )
         self.controller.changed.connect(self.reload)
         self.reload()
+
+    @staticmethod
+    def _button(text, callback):
+        button = QtWidgets.QPushButton(text)
+        button.clicked.connect(callback)
+        return button
 
     def _tab(self, name, actions):
         widget = QtWidgets.QWidget()
@@ -271,9 +297,7 @@ class CovResearchWindow(QtWidgets.QDialog):
         header.setSectionResizeMode(6, QtWidgets.QHeaderView.Stretch)
         layout.addWidget(table)
         row = QtWidgets.QHBoxLayout()
-        for text, callback in actions:
-            button = QtWidgets.QPushButton(text)
-            button.clicked.connect(callback)
+        for button in actions:
             row.addWidget(button)
         row.addStretch(1)
         layout.addLayout(row)
@@ -283,7 +307,7 @@ class CovResearchWindow(QtWidgets.QDialog):
     @staticmethod
     def _selected(table):
         item = table.item(table.currentRow(), 0)
-        return item.data(QtCore.Qt.UserRole) if item else None
+        return item.data(QtCore.Qt.UserRole) if item and item.isSelected() else None
 
     def _act(self, table, callback):
         job_id = self._selected(table)
@@ -300,10 +324,18 @@ class CovResearchWindow(QtWidgets.QDialog):
 
     def reload(self):
         rows = self.controller._rows
-        self._show_rows(self.queue_table, [row for row in rows if row['status'] != 'done'])
+        self._show_rows(self.queue_table, [row for row in rows if row['status'] not in ('done', 'removed')])
+        self._update_remove_button()
         history = [row for row in rows if row['has_result'] or row['status'] == 'failed']
         history.sort(key=lambda row: row['result_at'] or row['ended'] or row['created'], reverse=True)
         self._show_rows(self.history_table, history)
+
+    def _update_remove_button(self):
+        selected = self._selected(self.queue_table)
+        self.remove_button.setEnabled(any(
+            row['id'] == selected and row['status'] not in ('running', 'done', 'removed')
+            for row in self.controller._rows
+        ))
 
     def _show_rows(self, table, rows):
         selected = self._selected(table)

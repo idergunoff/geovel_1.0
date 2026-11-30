@@ -178,10 +178,14 @@ class CovStore:
             db.execute('BEGIN IMMEDIATE')
             match = db.execute('''
                 SELECT id, status FROM cov_jobs WHERE signature=?
-                ORDER BY CASE status WHEN 'done' THEN 0 WHEN 'running' THEN 1 ELSE 2 END, id DESC LIMIT 1
+                ORDER BY CASE status WHEN 'done' THEN 0 WHEN 'running' THEN 1 WHEN 'removed' THEN 3 ELSE 2 END,
+                         id DESC LIMIT 1
             ''', (signature,)).fetchone()
             if match is not None:
-                if ready and match['status'] in ('queued', 'paused', 'partial', 'failed'):
+                if match['status'] == 'removed':
+                    db.execute("UPDATE cov_jobs SET status=?, ended=NULL, message='' WHERE id=?",
+                               ('ready' if ready else 'queued', match['id']))
+                elif ready and match['status'] in ('queued', 'paused', 'partial', 'failed'):
                     db.execute("UPDATE cov_jobs SET status='ready', message='' WHERE id=?", (match['id'],))
                 return match['id']
             if payload is not None:
@@ -219,6 +223,15 @@ class CovStore:
     def pause_pending(self):
         with self.connect() as db:
             db.execute("UPDATE cov_jobs SET status='queued' WHERE status='ready'")
+
+    def remove_from_queue(self, job_id):
+        """Hide a job from the queue and retain its report and checkpoints."""
+        with self.connect() as db:
+            cursor = db.execute("""
+                UPDATE cov_jobs SET status='removed', message=''
+                WHERE id=? AND status IN ('queued','ready','paused','partial','failed')
+            """, (job_id,))
+            return cursor.rowcount == 1
 
     def repeat(self, job_id):
         with self.connect() as db:
