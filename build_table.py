@@ -294,6 +294,45 @@ def get_profile_spatial_coordinates(data_train):
     return profile_measure_coordinates(data_train['prof_well_index'], load_profiles)
 
 
+def get_cross_object_samples(sample_keys, markup_model, analysis_id):
+    """Resolve saved training rows to objects and real wells."""
+    keys = pd.Series(sample_keys, dtype='string').reset_index(drop=True)
+    parts = keys.str.extract(r'^(\d+)_(\d+|None|nan)?_(\d+)$')
+    profiles = pd.to_numeric(parts[0], errors='coerce').astype('Int64')
+    sources = pd.to_numeric(parts[1], errors='coerce').astype('Int64')
+    measurements = pd.to_numeric(parts[2], errors='coerce').astype('Int64')
+
+    objects = session.query(Profile.id, GeoradarObject.id, GeoradarObject.title).select_from(Profile).join(
+        Research, Profile.research_id == Research.id
+    ).join(GeoradarObject, Research.object_id == GeoradarObject.id).filter(
+        Profile.id.in_(profiles.dropna().unique().tolist())
+    ).all()
+    object_ids = profiles.map({profile_id: object_id for profile_id, object_id, _ in objects}).astype('Int64')
+    object_titles = {object_id: title or f'Объект {object_id}' for _, object_id, title in objects}
+
+    real_wells = {
+        well_id for (well_id,) in session.query(Well.id).filter(
+            Well.id.in_(sources[sources > 0].unique().tolist())
+        ).all()
+    }
+    wells = sources.where(sources.isin(real_wells))
+
+    # The saved key uses the same numeric field for Well.id and Intersection.id.
+    # Exclude intersection measurements even when their ID matches a real well.
+    intersections = set()
+    for markup in session.query(
+        markup_model.profile_id, markup_model.well_id, markup_model.list_measure, markup_model.list_fake,
+    ).filter_by(analysis_id=analysis_id, type_markup='intersection'):
+        if markup.well_id in real_wells:
+            indices = set(json.loads(markup.list_measure or '[]')) - set(json.loads(markup.list_fake or '[]'))
+            intersections.update((markup.profile_id, markup.well_id, index) for index in indices)
+    if intersections:
+        row_keys = pd.MultiIndex.from_arrays([profiles, sources, measurements])
+        wells = wells.mask(row_keys.isin(intersections))
+
+    return pd.DataFrame({'object_id': object_ids, 'well_id': wells}), object_titles
+
+
 def build_table_train_no_db(analisis: str, analisis_id: int, list_param: list) -> (pd.DataFrame, list):
 
     ui.progressBar.setMaximum(0)

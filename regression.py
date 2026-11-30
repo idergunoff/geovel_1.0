@@ -7,8 +7,8 @@ from mlxtend.cluster import Kmeans
 from pandas.core.common import random_state
 from scipy.cluster.vq import kmeans
 
-from draw import draw_radarogram, draw_formation, draw_fill, draw_fake, plot_groups_with_smoothed_hull, \
-    plot_graphs_by_group
+from draw import draw_radarogram, draw_formation, draw_fill, draw_fake
+from cross_object_validation import evaluate_cross_object
 from func import *
 from feature_mask_evaluator import FeatureMaskEvaluator, ScoreEarlyStopping, build_seed_masks
 from spatial_lgbm import SpatialLGBMRegressor, configure_spatial_lgbm, spatial_cv_params, spatial_training_note
@@ -20,6 +20,7 @@ from krige import draw_map
 from random_param_reg import push_random_param_reg
 from feature_selection import *
 from qt.regression_target_wizard import RegressionTargetWizard, WizardCandidate
+from qt.cross_object_report import CrossObjectReport
 
 _regression_target_check_dialog = None
 
@@ -1273,7 +1274,7 @@ def train_regression_model():
 
     update_list_saved_mask()
 
-    def build_torch_model(training_sample_train):
+    def build_torch_model(training_sample_train, *, input_dim=None):
         """ Сбор модели PyTorch """
 
         require_torch_stack()
@@ -1319,12 +1320,14 @@ def train_regression_model():
             threshold_mode='rel',
             lower_is_better=True,
         )
-        if ui_r.checkBox_pca.isChecked():
-            pca = PCA(n_components=ui_r.spinBox_pca.value())
-            training_sample_train = pca.fit_transform(training_sample_train)
+        if input_dim is None:
+            input_dim = np.asarray(training_sample_train).shape[1]
+            if ui_r.checkBox_pca.isChecked():
+                input_dim = ui_r.spinBox_pca.value()
+                if ui_r.checkBox_pca_mle.isChecked():
+                    input_dim = PCA(n_components='mle', random_state=0).fit(training_sample_train).n_components_
 
-        model = RegressionModel(np.array(training_sample_train).shape[1], output_dim, hidden_units, dropout_rate,
-                                activation_function)
+        model = RegressionModel(input_dim, output_dim, hidden_units, dropout_rate, activation_function)
 
         model_class = NeuralNetRegressor(
             model,
@@ -1509,7 +1512,7 @@ def train_regression_model():
         return model_reg, text_model
 
 
-    def build_stacking_voting_model():
+    def build_stacking_voting_model(x_train):
         """ Построить модель стекинга """
         estimators, list_model = [], []
 
@@ -1599,7 +1602,6 @@ def train_regression_model():
             estimators.append(('lss', lss))
             list_model.append('lss')
 
-        final_model, final_text_model = choice_model_regressor(ui_r.buttonGroup.checkedButton().text())
         list_model_text = ', '.join(list_model)
 
         if ui_r.buttonGroup_stack_vote.checkedButton().text() == 'Voting':
@@ -1607,6 +1609,11 @@ def train_regression_model():
             text_model = f'**Voting**: \n({list_model_text})\n'
             model_name = 'VOT'
         else:
+            final_name = ui_r.buttonGroup.checkedButton().text()
+            if final_name == 'TORCH':
+                final_model, final_text_model = build_torch_model(x_train, input_dim=len(estimators))
+            else:
+                final_model, final_text_model = choice_model_regressor(final_name, x_train)
             model_class = StackingRegressor(estimators=estimators, final_estimator=final_model, n_jobs=-1)
             text_model = f'**Stacking**:\nFinal estimator: {final_text_model}\n({list_model_text})\n'
             model_name = 'STACK'
@@ -2160,39 +2167,27 @@ def train_regression_model():
         ui_rs.pushButton_search_param.clicked.connect(search_param)
         show_work_window(RandomSearchReg)
 
-    def calc_model_reg():
-        """ Создание и тренировка модели """
-        list_param_reg = training_mask.resolve()
-        if list_param_reg is None:
-            return
-        training_sample = np.array(data_train[list_param_reg].values.tolist())
-
-        start_time = datetime.datetime.now()
+    def build_regression_pipeline(x_train, *, interactive=True):
         # Нормализация данных
         text_scaler = ''
 
         pipe_steps = []
         if ui_r.checkBox_stdscaler_reg.isChecked():
             std_scaler = StandardScaler()
-            pipe_steps.append(('scaler', std_scaler))
+            pipe_steps.append(('std_scaler', std_scaler))
             text_scaler += '\nStandardScaler'
         if ui_r.checkBox_robscaler_reg.isChecked():
             robust_scaler = RobustScaler()
-            pipe_steps.append(('scaler', robust_scaler))
+            pipe_steps.append(('robust_scaler', robust_scaler))
             text_scaler += '\nRobustScaler'
         if ui_r.checkBox_mnmxscaler_reg.isChecked():
             minmax_scaler = MinMaxScaler()
-            pipe_steps.append(('scaler', minmax_scaler))
+            pipe_steps.append(('minmax_scaler', minmax_scaler))
             text_scaler += '\nMinMaxScaler'
         if ui_r.checkBox_mxabsscaler_reg.isChecked():
             maxabs_scaler = MaxAbsScaler()
-            pipe_steps.append(('scaler', maxabs_scaler))
+            pipe_steps.append(('maxabs_scaler', maxabs_scaler))
             text_scaler += '\nMaxAbsScaler'
-
-        # Разделение данных на обучающую и тестовую выборки
-        x_train, x_test, y_train, y_test, train_rows, _ = train_test_split(
-            training_sample, target, np.arange(len(target)), test_size=0.2, random_state=42
-        )
 
         if ui_r.checkBox_pca.isChecked():
             n_comp = 'mle' if ui_r.checkBox_pca_mle.isChecked() else ui_r.spinBox_pca.value()
@@ -2206,19 +2201,20 @@ def train_regression_model():
             and ui_r.doubleSpinBox_lgbm_spatial_loss.value()
             and (ui_r.checkBox_stack_vote.isChecked() or ui_r.checkBox_baggig.isChecked())
         ):
-            QtWidgets.QMessageBox.warning(
-                Regressor, 'Spatial loss', 'Spatial loss доступен при обучении отдельной модели LGBM.'
-            )
-            return
+            message = 'Spatial loss доступен при обучении отдельной модели LGBM.'
+            if not interactive:
+                raise ValueError(message)
+            QtWidgets.QMessageBox.warning(Regressor, 'Spatial loss', message)
+            return None
 
         if ui_r.checkBox_stack_vote.isChecked():
-            model_class, text_model, model_name = build_stacking_voting_model()
+            model_class, text_model, model_name = build_stacking_voting_model(x_train)
         else:
             model_name = selected_model
             model_class, text_model = choice_model_regressor(model_name, x_train)
 
         if ui_r.checkBox_baggig.isChecked():
-            model_class = BaggingRegressor(base_estimator=model_class, n_estimators=ui_r.spinBox_bagging.value(),
+            model_class = BaggingRegressor(estimator=model_class, n_estimators=ui_r.spinBox_bagging.value(),
                                             random_state=0, n_jobs=-1)
         bagging_text = f'\nBagging: n_estimators={ui_r.spinBox_bagging.value()}' if ui_r.checkBox_baggig.isChecked() else ''
 
@@ -2228,6 +2224,25 @@ def train_regression_model():
 
         pipe_steps.append(('model', model_class))
         pipe = Pipeline(pipe_steps)
+        return pipe, model_name, text_model
+
+
+    def calc_model_reg():
+        """ Создание и тренировка модели """
+        list_param_reg = training_mask.resolve()
+        if list_param_reg is None:
+            return
+        training_sample = np.array(data_train[list_param_reg].values.tolist())
+
+        start_time = datetime.datetime.now()
+        x_train, x_test, y_train, y_test, train_rows, _ = train_test_split(
+            training_sample, target, np.arange(len(target)), test_size=0.2, random_state=42
+        )
+        pipeline = build_regression_pipeline(x_train)
+        if pipeline is None:
+            return
+        pipe, model_name, text_model = pipeline
+        model_class = pipe.named_steps['model']
 
         kf = KFold(n_splits=ui_r.spinBox_n_cross_val.value(), shuffle=True, random_state=0)
         if ui_r.checkBox_cross_val.isChecked():
@@ -2406,162 +2421,38 @@ def train_regression_model():
 
 
     def calc_cov():
-        """ Кросс-объектная валидация """
+        """Кросс-объектная валидация по скважинам."""
         list_param_reg = training_mask.resolve()
         if list_param_reg is None:
             return
 
-        def get_obj_title(prof_well_index):
-            prof_id = prof_well_index.split('_')[0]
-            obj = session.query(GeoradarObject).join(Research).join(Profile).filter(Profile.id == prof_id).first()
-            return obj.title
+        features = data_train[list_param_reg].to_numpy(dtype=float)
+        samples, titles = get_cross_object_samples(data_train['prof_well_index'], MarkupReg, analysis_id)
+        model_name = (
+            ui_r.buttonGroup_stack_vote.checkedButton().text() if ui_r.checkBox_stack_vote.isChecked()
+            else ui_r.buttonGroup.checkedButton().text()
+        )
 
-        def get_coordinates_x(prof_well_index):
-            well_id = int(prof_well_index.split('_')[1])
-            try:
-                return session.query(Well).filter(Well.id == well_id).first().x_coord
-            except AttributeError:
-                return None
+        def predict_fold(X, y, train, test):
+            pipe, _, _ = build_regression_pipeline(X[train], interactive=False)
+            model = pipe.named_steps['model']
+            pipe.fit(X[train], y[train].astype(np.float32), **spatial_fit_params(model, train))
+            return pipe.predict(X[test])
 
-        def get_coordinates_y(prof_well_index):
-            well_id = int(prof_well_index.split('_')[1])
-            try:
-                return session.query(Well).filter(Well.id == well_id).first().y_coord
-            except AttributeError:
-                return None
+        def progress(number, total, _title):
+            ui.progressBar.setMaximum(total)
+            ui.progressBar.setValue(number)
+            ui.progressBar.repaint()
 
-        data_train_cov = data_train.copy()
-        data_train_cov['obj_title'] = data_train_cov['prof_well_index'].apply(get_obj_title)
-        data_train_cov['x_coord'] = data_train_cov['prof_well_index'].apply(get_coordinates_x)
-        data_train_cov['y_coord'] = data_train_cov['prof_well_index'].apply(get_coordinates_y)
-
-
-        training_sample = np.array(data_train_cov[list_param_reg].values.tolist())
-
-        markup = np.array(sum(data_train[['target_value']].values.tolist(), []))
-        groups = np.array(sum(data_train_cov[['obj_title']].values.tolist(), []))
-
-
-        # Нормализация данных
-        text_scaler = ''
-
-        pipe_steps = []
-        if ui_r.checkBox_stdscaler_reg.isChecked():
-            std_scaler = StandardScaler()
-            pipe_steps.append(('scaler', std_scaler))
-            text_scaler += '\nStandardScaler'
-        if ui_r.checkBox_robscaler_reg.isChecked():
-            robust_scaler = RobustScaler()
-            pipe_steps.append(('scaler', robust_scaler))
-            text_scaler += '\nRobustScaler'
-        if ui_r.checkBox_mnmxscaler_reg.isChecked():
-            minmax_scaler = MinMaxScaler()
-            pipe_steps.append(('scaler', minmax_scaler))
-            text_scaler += '\nMinMaxScaler'
-        if ui_r.checkBox_mxabsscaler_reg.isChecked():
-            maxabs_scaler = MaxAbsScaler()
-            pipe_steps.append(('scaler', maxabs_scaler))
-            text_scaler += '\nMaxAbsScaler'
-
-        if ui_r.checkBox_pca.isChecked():
-            n_comp = 'mle' if ui_r.checkBox_pca_mle.isChecked() else ui_r.spinBox_pca.value()
-            pca = PCA(n_components=n_comp, random_state=0)
-            pipe_steps.append(('pca', pca))
-        text_pca = f'\nPCA: n_components={n_comp}' if ui_r.checkBox_pca.isChecked() else ''
-
-        model_name = ui_r.buttonGroup.checkedButton().text()
-        model_class, text_model = choice_model_regressor(model_name, training_sample)
-
-        text_model += text_scaler
-        text_model += text_pca
-
-        pipe_steps.append(('model', model_class))
-        pipe = Pipeline(pipe_steps)
-
-        # logo = LeaveOneGroupOut()
-
-        # Передаём groups и logo как cv
-        # scores = cross_val_score(pipe, training_sample, markup, cv=logo, groups=groups)
-
-        scores = []
-        group_order = []
-        group_sizes = []
-        group_r2 = []
-        graphs = []
-        all_list = []
-
-        ui.progressBar.setMaximum(len(set(list(groups))))
-        n_progress = 1
-        for train_idx, test_idx in LeaveOneGroupOut().split(training_sample, markup, groups):
-            ui.progressBar.setValue(n_progress)
-            start_time = datetime.datetime.now()
-
-            if ui_r.checkBox_cov_percent.isChecked():
-                if len(test_idx) / len(markup) < ui_r.spinBox_cov_percent.value() / 100:
-                    n_progress += 1
-                    continue
-
-            pipe.fit(training_sample[train_idx], markup[train_idx], **spatial_fit_params(model_class, train_idx))
-            y_pred = pipe.predict(training_sample[test_idx])
-            score = pipe.score(training_sample[test_idx], markup[test_idx])
-            r2 = r2_score(markup[test_idx], y_pred)
-
-            for_graph = pd.DataFrame({'x': markup[test_idx], 'y': y_pred})
-
-            test_group = np.unique(groups[test_idx])[0]
-
-            group_size = int(len(test_idx)/10) if len(test_idx)%10 == 0 else int(len(test_idx)/10) + 1
-
-
-            all_list.append([score, test_group, group_size, r2, for_graph])
-
-            finish_time = datetime.datetime.now()
-            inter_time = finish_time - start_time
-            set_info(f'Качество "{test_group}": {score}. Время выполнения: {inter_time}, осталось: {(len(set(list(groups))) - n_progress) * inter_time}', 'blue')
-            n_progress += 1
-
-
-        # Сортируем по group_sizes
-
-        all_list = sorted(all_list, key=lambda x: x[2], reverse=True)
-        for i in all_list:
-            scores.append(i[0])
-            group_order.append(i[1])
-            group_sizes.append(i[2])
-            group_r2.append(i[3])
-            graphs.append(i[4])
-
-
-        # Создаём словарь: group -> score
-        group_to_score = dict(zip(group_order, scores))
-
-        # Добавляем столбец score для каждой строки по obj_title
-        data_train_cov['group_score'] = data_train_cov['obj_title'].map(group_to_score)
-
-        # Собираем подписи
-        labels = [f"{g}\n(n={s}\nr2={r2})" for g, s, r2 in zip(group_order, group_sizes, group_r2)]
-
-        # Рисуем график
-        plt.figure(figsize=(15, 12))
-        bars = plt.bar(range(len(scores)), scores, color='skyblue', edgecolor='black')
-
-        # Подписываем столбики снизу
-        plt.xticks(ticks=range(len(scores)), labels=labels, rotation=90, fontsize=12)
-
-        # Значения сверху столбиков
-        for i, bar in enumerate(bars):
-            yval = bar.get_height()
-            plt.text(bar.get_x() + bar.get_width() / 2, yval + 0.01, f'{yval:.2f}', ha='center', va='bottom')
-
-        plt.title(f'{model_name}\nMean acc: {np.mean(scores):.2f} Std: {np.std(scores):.2f}\nMean r2: {np.mean(group_r2):.2f} Std: {np.std(group_r2):.2f}')
-        plt.ylabel('Score')
-        # plt.ylim(0, 1.05)
-        plt.grid(axis='y', linestyle='--', alpha=0.7)
-        plt.tight_layout()
-        plt.show(block=False)
-
-        plot_groups_with_smoothed_hull(data_train_cov)
-        plot_graphs_by_group(graphs, group_order)
+        minimum = ui_r.spinBox_cov_percent.value() / 100 if ui_r.checkBox_cov_percent.isChecked() else 0
+        result = evaluate_cross_object(
+            features, data_train['target_value'].to_numpy(), samples, titles, predict_fold,
+            minimum_well_share=minimum, progress=progress,
+        )
+        show_work_window(CrossObjectReport(
+            result, model_name, classification=False, parent=Regressor,
+            uses_saved_predictions=any(name.startswith('model_') for name in list_param_reg),
+        ))
 
     def calc_model_regression_by_cvw():
         """ Кросс-валидация по скважинам """

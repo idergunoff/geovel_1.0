@@ -112,6 +112,30 @@ def save_prediction(runtime, formation, type_model, model_id, values, legacy_sta
     runtime.db.commit()
 
 
+def test_cross_object_samples_distinguish_same_name_objects_and_intersection_ids(runtime):
+    first = db_models.GeoradarObject(id=1, title='Север')
+    second = db_models.GeoradarObject(id=2, title='Север')
+    runtime.db.add_all([
+        db_models.Profile(id=7, research=db_models.Research(object=first)),
+        db_models.Profile(id=8, research=db_models.Research(object=second)),
+        db_models.Well(id=10, name='Скважина'),
+        db_models.MarkupReg(
+            analysis_id=1, profile_id=7, well_id=10, type_markup='intersection',
+            list_measure='[2, 3]', list_fake='[3]',
+        ),
+    ])
+    runtime.db.commit()
+
+    samples, titles = runtime.functions['get_cross_object_samples'](
+        ['7_10_1', '7_10_2', '7_10_3', '8_0_1', '8_99_1', '8_None_1', '99_10_1', 'bad'],
+        db_models.MarkupReg, 1,
+    )
+
+    assert titles == {1: 'Север', 2: 'Север'}
+    assert samples.object_id.fillna(0).tolist() == [1, 1, 1, 2, 2, 2, 0, 0]
+    assert samples.well_id.fillna(0).tolist() == [10, 0, 10, 0, 0, 0, 10, 0]
+
+
 @pytest.mark.parametrize('type_model,values', [('cls', [0.1, 0.2, 0.3]), ('reg', [10, 20, 30])])
 @pytest.mark.parametrize('legacy_stale', [False, True])
 def test_saved_predictions_skip_model_loading_and_parameter_collection(runtime, formation, type_model, values, legacy_stale):
