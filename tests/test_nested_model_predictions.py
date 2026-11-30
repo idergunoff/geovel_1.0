@@ -118,7 +118,8 @@ def test_cross_object_samples_distinguish_same_name_objects_and_intersection_ids
     runtime.db.add_all([
         db_models.Profile(id=7, research=db_models.Research(object=first)),
         db_models.Profile(id=8, research=db_models.Research(object=second)),
-        db_models.Well(id=10, name='Скважина'),
+        db_models.Well(id=10, name='Скважина', x_coord=120.5, y_coord=230.5),
+        db_models.Well(id=11, name='Без координат'),
         db_models.MarkupReg(
             analysis_id=1, profile_id=7, well_id=10, type_markup='intersection',
             list_measure='[2, 3]', list_fake='[3]',
@@ -126,14 +127,15 @@ def test_cross_object_samples_distinguish_same_name_objects_and_intersection_ids
     ])
     runtime.db.commit()
 
-    samples, titles = runtime.functions['get_cross_object_samples'](
-        ['7_10_1', '7_10_2', '7_10_3', '8_0_1', '8_99_1', '8_None_1', '99_10_1', 'bad'],
+    samples, titles, locations = runtime.functions['get_cross_object_samples'](
+        ['7_10_1', '7_10_2', '7_10_3', '8_0_1', '8_99_1', '8_None_1', '99_10_1', 'bad', '8_11_3'],
         db_models.MarkupReg, 1,
     )
 
     assert titles == {1: 'Север', 2: 'Север'}
-    assert samples.object_id.fillna(0).tolist() == [1, 1, 1, 2, 2, 2, 0, 0]
-    assert samples.well_id.fillna(0).tolist() == [10, 0, 10, 0, 0, 0, 10, 0]
+    assert samples.object_id.fillna(0).tolist() == [1, 1, 1, 2, 2, 2, 0, 0, 2]
+    assert samples.well_id.fillna(0).tolist() == [10, 0, 10, 0, 0, 0, 10, 0, 11]
+    assert list(locations.itertuples(index=False, name=None)) == [(1, 10, 120.5, 230.5)]
 
 
 @pytest.mark.parametrize('type_model,values', [('cls', [0.1, 0.2, 0.3]), ('reg', [10, 20, 30])])

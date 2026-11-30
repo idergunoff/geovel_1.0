@@ -510,7 +510,7 @@ def train_classifier(data_train: pd.DataFrame, list_param: list, list_param_save
         feature_names = input_features(list_param)
         features = data_train[feature_names].to_numpy(dtype=float)
         labels = tuple(list_marker)
-        samples, titles = get_cross_object_samples(data_train['prof_well_index'], MarkupMLP, analysis_id)
+        samples, titles, well_locations = get_cross_object_samples(data_train['prof_well_index'], MarkupMLP, analysis_id)
         stack_vote = ui_cls.checkBox_stack_vote.isChecked()
         model_name = (
             ui_cls.buttonGroup_stack_vote.checkedButton().text() if stack_vote
@@ -540,7 +540,7 @@ def train_classifier(data_train: pd.DataFrame, list_param: list, list_param_save
             on_object_complete=cross_object_info_progress(set_info, ui.info, classification=True),
         )
         show_work_window(CrossObjectReport(
-            result, model_name, classification=True, parent=Classifier,
+            result, model_name, classification=True, well_locations=well_locations, parent=Classifier,
             uses_saved_predictions=any(name.startswith('model_') for name in feature_names),
         ))
 

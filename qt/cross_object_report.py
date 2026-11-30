@@ -2,13 +2,13 @@ from collections import Counter
 from datetime import timedelta
 from html import escape
 
-from PyQt5 import QtCore, QtWidgets
+from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg, NavigationToolbar2QT
+from matplotlib.figure import Figure
+from PyQt5 import QtCore, QtGui, QtWidgets
 
-
-def _format_score(score, classification):
-    if score is None:
-        return 'н/д'
-    return f'{score:.1%}' if classification else f'{score:.4g}'
+from qt.cross_object_charts import (
+    format_score, plot_class_recalls, plot_object_quality, plot_regression_predictions, plot_well_map,
+)
 
 
 def cross_object_info_progress(set_info, info_widget, *, classification):
@@ -21,7 +21,7 @@ def cross_object_info_progress(set_info, info_widget, *, classification):
         nonlocal checked_count, checked_time
         details = [f'COV {number}/{total} «{row.title}»', f'{row.wells} скв.']
         if row.score is not None:
-            details.append(f'{metric} {_format_score(row.score, classification)}')
+            details.append(f'{metric} {format_score(row.score, classification)}')
         if row.note:
             details.append(' '.join(row.note.split()))
         for item in row.classes:
@@ -45,26 +45,21 @@ def cross_object_info_progress(set_info, info_widget, *, classification):
     return report
 
 
+class _ChartToolbar(NavigationToolbar2QT):
+    toolitems = tuple(
+        item for item in NavigationToolbar2QT.toolitems if item[0] not in {'Subplots', 'Customize'}
+    )
+
+
 class CrossObjectReport(QtWidgets.QDialog):
-    def __init__(self, result, model_name, *, classification, uses_saved_predictions=False, parent=None):
+    def __init__(
+        self, result, model_name, *, classification, well_locations=None, uses_saved_predictions=False, parent=None,
+    ):
         super().__init__(parent)
         self.setWindowTitle(f'Проверка по объектам · {model_name}')
-        self.resize(820, 430)
+        self.resize(980, 680)
         layout = QtWidgets.QVBoxLayout(self)
-
-        metric = 'Сбалансированная точность' if classification else 'Средняя абсолютная ошибка (MAE)'
-        headline = QtWidgets.QLabel(f'{metric}  ·  {_format_score(result.score, classification)}')
-        font = headline.font()
-        font.setPointSize(font.pointSize() + 6)
-        font.setBold(True)
-        headline.setFont(font)
-        layout.addWidget(headline)
-
-        checked = sum(row.checked for row in result.objects)
-        layout.addWidget(QtWidgets.QLabel(
-            f'Проверено {checked} из {len(result.objects)} объектов · '
-            f'{result.wells_checked} из {result.wells_total} скважин'
-        ))
+        layout.addWidget(self._summary(result, classification))
         if classification and result.wells_checked:
             if result.score is None:
                 detail = 'Для общего итога нужны прогнозы по всем классам.'
@@ -77,41 +72,39 @@ class CrossObjectReport(QtWidgets.QDialog):
             label.setWordWrap(True)
             layout.addWidget(label)
 
-        table = QtWidgets.QTableWidget(len(result.objects), 4)
-        table.setHorizontalHeaderLabels(['Объект', 'Скважин', 'Качество', 'Примечание'])
-        table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
-        table.setAlternatingRowColors(True)
-        table.setWordWrap(True)
-        table.verticalHeader().hide()
-        header = table.horizontalHeader()
-        header.setSectionResizeMode(QtWidgets.QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(0, QtWidgets.QHeaderView.Interactive)
-        header.resizeSection(0, 180)
-        header.setSectionResizeMode(3, QtWidgets.QHeaderView.Stretch)
-        titles = Counter(row.title for row in result.objects)
-        for index, row in enumerate(result.objects):
-            title = f'{row.title} (ID {row.object_id})' if titles[row.title] > 1 else row.title
-            present = [item for item in row.classes if item.wells]
-            notes = []
-            if row.note:
-                notes.append(row.note)
-            if len(present) == 1 and row.checked:
-                item = present[0]
-                notes.append(f'Только класс {item.label} · верно {item.recall:.1%}')
-            elif present and row.checked and row.score is None:
-                notes.append('В объекте только часть классов')
-            if present:
-                notes.append(' · '.join(f'{item.label} — {item.wells} скв.' for item in present))
-            if row.wells == 1:
-                notes.append('Одна скважина')
-            for column, value in enumerate((
-                title, str(row.wells), _format_score(row.score, classification), '\n'.join(notes),
-            )):
-                item = QtWidgets.QTableWidgetItem(value)
-                item.setToolTip(value)
-                table.setItem(index, column, item)
-        layout.addWidget(table)
-        table.resizeRowsToContents()
+        duplicates = Counter(row.title for row in result.objects)
+        titles = {
+            row.object_id: f'{row.title} (ID {row.object_id})' if duplicates[row.title] > 1 else row.title
+            for row in result.objects
+        }
+        tabs = QtWidgets.QTabWidget()
+        layout.addWidget(tabs, stretch=1)
+
+        page, canvas = self._chart_page(height=max(340, 85 + 31 * len(result.objects)))
+        plot_object_quality(canvas.figure, result, titles, classification=classification)
+        tabs.addTab(page, 'По объектам')
+
+        page, canvas = self._chart_page()
+        annotations = plot_well_map(
+            canvas.figure, result, titles, well_locations, classification=classification,
+        )
+        if annotations:
+            mapped = well_locations['well_id'].nunique()
+            if mapped < result.wells_total:
+                page.layout().insertWidget(0, QtWidgets.QLabel(
+                    f'Координаты доступны для {mapped} из {result.wells_total} скважин'
+                ))
+            self._map_tooltips(canvas, annotations)
+        tabs.addTab(page, 'Карта скважин')
+
+        if classification:
+            page, canvas = self._chart_page(height=max(340, 116 + 40 * len(result.objects)))
+            plot_class_recalls(canvas.figure, result, titles)
+            tabs.addTab(page, 'По классам')
+        else:
+            tabs.addTab(self._prediction_page(result, titles), 'Факт и прогноз')
+
+        tabs.addTab(self._table(result, titles, classification), 'Таблица')
 
         excluded = []
         if result.rows_without_object:
@@ -129,3 +122,122 @@ class CrossObjectReport(QtWidgets.QDialog):
         buttons.button(QtWidgets.QDialogButtonBox.Close).setText('Закрыть')
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    @staticmethod
+    def _summary(result, classification):
+        panel = QtWidgets.QFrame()
+        panel.setObjectName('covSummary')
+        panel.setStyleSheet(
+            'QFrame#covSummary { background: palette(base); border: 1px solid palette(midlight); border-radius: 8px; }'
+        )
+        layout = QtWidgets.QGridLayout(panel)
+        layout.setContentsMargins(15, 8, 15, 10)
+        layout.setVerticalSpacing(2)
+        layout.setHorizontalSpacing(22)
+        layout.setColumnStretch(0, 3)
+        layout.setColumnStretch(1, 2)
+        layout.setColumnStretch(2, 2)
+        metric = 'Сбалансированная точность' if classification else 'Средняя абсолютная ошибка (MAE)'
+        checked = sum(row.checked for row in result.objects)
+        for column, (label, value) in enumerate((
+            (metric, format_score(result.score, classification)),
+            ('Проверено объектов', f'{checked} из {len(result.objects)}'),
+            ('Проверено скважин', f'{result.wells_checked} из {result.wells_total}'),
+        )):
+            name = QtWidgets.QLabel(label)
+            name.setWordWrap(True)
+            layout.addWidget(name, 0, column, alignment=QtCore.Qt.AlignTop)
+            number = QtWidgets.QLabel(value)
+            font = number.font()
+            font.setPointSize(font.pointSize() + (11 if column == 0 else 6))
+            font.setBold(True)
+            number.setFont(font)
+            layout.addWidget(number, 1, column)
+        return panel
+
+    @staticmethod
+    def _chart_page(*, height=None):
+        page = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(page)
+        layout.setContentsMargins(4, 2, 4, 4)
+        figure = Figure(layout='constrained')
+        canvas = FigureCanvasQTAgg(figure)
+        layout.addWidget(_ChartToolbar(canvas, page))
+        if height is None:
+            layout.addWidget(canvas, stretch=1)
+        else:
+            canvas.setMinimumHeight(height)
+            scroll = QtWidgets.QScrollArea()
+            scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+            scroll.setWidgetResizable(True)
+            scroll.setWidget(canvas)
+            layout.addWidget(scroll, stretch=1)
+        return page, canvas
+
+    @staticmethod
+    def _map_tooltips(canvas, annotations):
+        def show_tooltip(event):
+            for artist, label in annotations.items():
+                if event.inaxes is artist.axes and artist.contains(event)[0]:
+                    tooltip = escape(label).replace('\n', '<br>')
+                    QtWidgets.QToolTip.showText(QtGui.QCursor.pos(), tooltip, canvas)
+                    return
+            QtWidgets.QToolTip.hideText()
+
+        canvas.mpl_connect('motion_notify_event', show_tooltip)
+        canvas.mpl_connect('figure_leave_event', lambda _: QtWidgets.QToolTip.hideText())
+
+    def _prediction_page(self, result, titles):
+        page, canvas = self._chart_page()
+        selector = QtWidgets.QComboBox()
+        selector.addItem('Все проверенные объекты', None)
+        for row in result.objects:
+            if row.checked:
+                selector.addItem(titles[row.object_id], row.object_id)
+        if selector.count() > 1:
+            page.layout().insertWidget(0, selector)
+
+        def redraw():
+            plot_regression_predictions(canvas.figure, result.regression_predictions, selector.currentData())
+            canvas.toolbar.update()
+            canvas.draw_idle()
+
+        selector.currentIndexChanged.connect(redraw)
+        redraw()
+        return page
+
+    @staticmethod
+    def _table(result, titles, classification):
+        table = QtWidgets.QTableWidget(len(result.objects), 4)
+        table.setHorizontalHeaderLabels(['Объект', 'Скважин', 'Качество', 'Примечание'])
+        table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        table.setAlternatingRowColors(True)
+        table.setWordWrap(True)
+        table.verticalHeader().hide()
+        header = table.horizontalHeader()
+        header.setSectionResizeMode(QtWidgets.QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(0, QtWidgets.QHeaderView.Interactive)
+        header.resizeSection(0, 180)
+        header.setSectionResizeMode(3, QtWidgets.QHeaderView.Stretch)
+        for index, row in enumerate(result.objects):
+            present = [item for item in row.classes if item.wells]
+            notes = []
+            if row.note:
+                notes.append(row.note)
+            if len(present) == 1 and row.checked:
+                item = present[0]
+                notes.append(f'Только класс {item.label} · верно {item.recall:.1%}')
+            elif present and row.checked and row.score is None:
+                notes.append('В объекте только часть классов')
+            if present:
+                notes.append(' · '.join(f'{item.label} — {item.wells} скв.' for item in present))
+            if row.wells == 1:
+                notes.append('Одна скважина')
+            for column, value in enumerate((
+                titles[row.object_id], str(row.wells), format_score(row.score, classification), '\n'.join(notes),
+            )):
+                item = QtWidgets.QTableWidgetItem(value)
+                item.setToolTip(value)
+                table.setItem(index, column, item)
+        table.resizeRowsToContents()
+        return table

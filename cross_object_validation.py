@@ -31,6 +31,13 @@ class ObjectResult:
 
 
 @dataclass
+class RegressionPredictions:
+    object_ids: np.ndarray
+    actual: np.ndarray
+    predicted: np.ndarray
+
+
+@dataclass
 class CrossObjectResult:
     objects: list[ObjectResult]
     score: float | None
@@ -39,6 +46,7 @@ class CrossObjectResult:
     rows_without_object: int
     rows_without_well: int
     classes: tuple[ClassResult, ...]
+    regression_predictions: RegressionPredictions | None = None
 
 
 def _weights(wells):
@@ -161,16 +169,19 @@ def evaluate_cross_object(
                 on_object_complete(number, len(object_ids), row, perf_counter() - started)
 
     tested = np.concatenate(test_positions) if test_positions else np.empty(0, dtype=int)
+    predicted = np.concatenate(predictions) if predictions else None
     score, classes = None, ()
+    regression_predictions = None
     if classification:
-        score, classes = _classification_metrics(
-            y[tested], wells[tested], labels, np.concatenate(predictions) if predictions else None,
-        )
+        score, classes = _classification_metrics(y[tested], wells[tested], labels, predicted)
     elif tested.size:
-        errors = np.abs(y[tested] - np.concatenate(predictions))
+        actual = y[tested]
+        errors = np.abs(actual - predicted)
         score = float(np.average(errors, weights=_weights(wells[tested])))
+        regression_predictions = RegressionPredictions(groups[tested], actual, predicted)
     objects.sort(key=lambda row: (-row.wells, row.title.casefold(), row.object_id))
     return CrossObjectResult(
         objects, score, np.unique(wells[tested]).size, total_wells,
         int((groups == 0).sum()), int(((groups != 0) & (wells == 0)).sum()), classes,
+        regression_predictions,
     )
