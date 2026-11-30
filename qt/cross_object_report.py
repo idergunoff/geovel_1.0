@@ -6,9 +6,12 @@ from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg, NavigationTool
 from matplotlib.figure import Figure
 from PyQt5 import QtCore, QtGui, QtWidgets
 
+from cov_report_export import SAVED_PREDICTIONS_NOTE
 from qt.cross_object_charts import (
     format_score, plot_class_recalls, plot_object_quality, plot_regression_predictions, plot_well_map,
 )
+from qt.cross_object_export import CrossObjectExportDialog
+from qt.work_windows import show_work_window
 
 
 def cross_object_info_progress(set_info, info_widget, *, classification):
@@ -112,13 +115,19 @@ class CrossObjectReport(QtWidgets.QDialog):
         if result.rows_without_well:
             excluded.append(f'Измерений вне оценки по скважинам — {result.rows_without_well}')
         if uses_saved_predictions:
-            excluded.append('Признаки включают прогнозы сохранённых моделей, рассчитанные вне COV.')
+            excluded.append(SAVED_PREDICTIONS_NOTE)
         if excluded:
             label = QtWidgets.QLabel('\n'.join(excluded))
             label.setWordWrap(True)
             layout.addWidget(label)
 
         buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
+        export = buttons.addButton('Экспорт для отчёта', QtWidgets.QDialogButtonBox.ActionRole)
+        export.setEnabled(bool(result.objects))
+        export.clicked.connect(lambda: show_work_window(CrossObjectExportDialog(
+            result, titles, well_locations, model_name, classification=classification,
+            uses_saved_predictions=uses_saved_predictions, parent=self,
+        )))
         buttons.button(QtWidgets.QDialogButtonBox.Close).setText('Закрыть')
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)

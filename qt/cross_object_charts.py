@@ -1,3 +1,5 @@
+from textwrap import wrap
+
 import numpy as np
 from matplotlib import colormaps
 from matplotlib.cm import ScalarMappable
@@ -60,18 +62,28 @@ def _object_label(row, titles, width):
     return _compact_label(row.title, width, suffix)
 
 
+def _report_label(title, width):
+    lines = wrap(title, width)
+    if len(lines) > 2:
+        lines = [f'{lines[0]}…', f'…{lines[-1]}']
+    return '\n'.join(lines)
+
+
 def _empty(axis, message):
     axis.set_axis_off()
     axis.text(0.5, 0.5, message, ha='center', va='center', color=MUTED,
               fontsize=12, transform=axis.transAxes)
 
 
-def plot_object_quality(figure, result, titles, *, classification):
+def plot_object_quality(figure, result, titles, *, classification, axis_max=None, label_width=None):
     axis = _axes(figure)
     if not result.objects:
         _empty(axis, 'Нет объектов для сравнения')
         return
-    labels = [_object_label(row, titles, 34) for row in result.objects]
+    labels = [
+        _object_label(row, titles, 34) if label_width is None else _report_label(titles[row.object_id], label_width)
+        for row in result.objects
+    ]
     axis.set_yticks(range(len(labels)), [
         f'{name}  ·  {row.wells} скв.' for name, row in zip(labels, result.objects)
     ])
@@ -91,18 +103,20 @@ def plot_object_quality(figure, result, titles, *, classification):
         axis.text(1.025, index, value, transform=axis.get_yaxis_transform(), va='center',
                   color=color, fontsize=9, clip_on=False)
     if result.score is not None:
-        label = f'Итог по скважинам  {format_score(result.score, classification)}'
+        label = f'Итог COV  {format_score(result.score, classification)}'
         axis.axvline(result.score, color=BLUE, linewidth=1.6, linestyle='--', label=label, zorder=4)
         axis.legend(loc='lower left', bbox_to_anchor=(0, 1.01), frameon=False, labelcolor=TEXT, borderaxespad=0)
     if classification:
         axis.set_xlim(0, 1)
         axis.xaxis.set_major_formatter(PercentFormatter(1))
+    elif axis_max is not None:
+        axis.set_xlim(0, axis_max)
     else:
         high = max([row.score for row in result.objects if row.score is not None] + [result.score or 0])
         axis.set_xlim(0, high * 1.1 if high else 1)
 
 
-def plot_class_recalls(figure, result, titles):
+def plot_class_recalls(figure, result, titles, *, label_width=None):
     axis = _axes(figure)
     if not result.objects or not result.classes:
         _empty(axis, 'Нет данных по классам')
@@ -116,8 +130,19 @@ def plot_class_recalls(figure, result, titles):
             text = '—' if item.wells == 0 else f'{format_score(item.recall, True)}\n{item.wells} скв.'
             axis.text(column, row_index, text, ha='center', va='center', fontsize=9,
                       color='white' if item.recall is not None and item.recall >= 0.63 else TEXT)
-    image = axis.imshow(values, cmap=cmap, vmin=0, vmax=1, aspect='auto', interpolation='nearest', zorder=0)
-    axis.set_yticks(range(len(result.objects)), [_object_label(row, titles, 34) for row in result.objects])
+    if label_width is None:
+        image = axis.imshow(values, cmap=cmap, vmin=0, vmax=1, aspect='auto', interpolation='nearest', zorder=0)
+    else:
+        image = axis.pcolormesh(
+            np.arange(len(result.classes) + 1) - 0.5, np.arange(len(result.objects) + 1) - 0.5,
+            values, cmap=cmap, vmin=0, vmax=1, zorder=0,
+        )
+        axis.invert_yaxis()
+    axis.set_yticks(range(len(result.objects)), [
+        _object_label(row, titles, 34) if label_width is None else
+        _report_label(titles[row.object_id], label_width)
+        for row in result.objects
+    ])
     axis.set_xticks(range(len(result.classes)), [
         _compact_label(item.label, 23) for item in result.classes
     ])
@@ -132,7 +157,7 @@ def plot_class_recalls(figure, result, titles):
     legend.outline.set_visible(False)
 
 
-def plot_well_map(figure, result, titles, locations, *, classification):
+def plot_well_map(figure, result, titles, locations, *, classification, axis_max=None, map_labels=None):
     axis = _axes(figure)
     if locations is None or locations.empty:
         _empty(axis, 'Нет координат скважин для карты')
@@ -145,7 +170,7 @@ def plot_well_map(figure, result, titles, locations, *, classification):
         return {}
     groups = list(locations.groupby('object_id', sort=False))
     scores = [rows[object_id].score for object_id, _ in groups if rows[object_id].score is not None]
-    norm = Normalize(0, 1 if classification else (max(scores, default=0) or 1))
+    norm = Normalize(0, 1 if classification else (axis_max or max(scores, default=0) or 1))
     annotations = {}
     statuses = {}
     for object_id, group in groups:
@@ -171,7 +196,12 @@ def plot_well_map(figure, result, titles, locations, *, classification):
                               edgecolors=color, linewidths=1.2, picker=6)
         title = titles[object_id]
         annotations[artist] = f'{title}\n{detail}\nКоординаты у {len(group)} из {row.wells} скв.'
-        if len(groups) <= 10:
+        if map_labels is not None:
+            center = points.mean(axis=0)
+            axis.annotate(map_labels[object_id], center, xytext=(4, 6), textcoords='offset points',
+                          color=TEXT, fontsize=9, weight='bold', zorder=5,
+                          bbox=dict(facecolor='white', edgecolor=color, boxstyle='round,pad=0.18'))
+        elif len(groups) <= 10:
             center = points.mean(axis=0)
             axis.annotate(_object_label(row, titles, 22), center,
                           xytext=(4, 6), textcoords='offset points', color=TEXT, fontsize=8)
@@ -195,7 +225,7 @@ def plot_well_map(figure, result, titles, locations, *, classification):
     return annotations
 
 
-def plot_regression_predictions(figure, predictions, object_id=None):
+def plot_regression_predictions(figure, predictions, object_id=None, *, rasterized=True):
     axis = _axes(figure)
     if predictions is None:
         _empty(axis, 'Нет отложенных прогнозов для сравнения')
@@ -217,7 +247,7 @@ def plot_regression_predictions(figure, predictions, object_id=None):
         actual, predicted = actual[subset], predicted[subset]
     axis.plot([lower, upper], [lower, upper], linestyle='--', color=BLUE, linewidth=1.4,
               label='Точное совпадение')
-    axis.scatter(actual, predicted, s=19, alpha=0.46, color=TEAL, edgecolors='none', rasterized=True)
+    axis.scatter(actual, predicted, s=19, alpha=0.46, color=TEAL, edgecolors='none', rasterized=rasterized)
     axis.set(xlabel='Факт', ylabel='Прогноз', xlim=(lower, upper), ylim=(lower, upper))
     axis.grid(color=GRID, linewidth=0.8)
     axis.set_aspect('equal', adjustable='box')
