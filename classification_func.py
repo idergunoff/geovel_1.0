@@ -8,7 +8,7 @@ import matplotlib.pyplot as plt
 from sklearn.model_selection import cross_validate
 from sklearn.preprocessing import FunctionTransformer, PowerTransformer
 
-from draw import plot_groups_with_smoothed_hull
+from cross_object_validation import evaluate_cross_object
 from func import *
 
 from build_table import *
@@ -21,6 +21,7 @@ from spatial_lgbm import (SpatialLGBMClassifier, build_lgbm_classifier, classifi
 from training_feature_mask import TrainingFeatureMask
 from geochem_preprocessing import ComponentSelector
 from qt.l1_controls import configure_l1_controls
+from qt.cross_object_report import CrossObjectReport
 
 LOGGER = logging.getLogger(__name__)
 
@@ -243,7 +244,15 @@ def train_classifier(data_train: pd.DataFrame, list_param: list, list_param_save
 
         model = Model(training_sample_train.shape[1], output_dim, hidden_units, dropout_rate, activation_function)
 
-        model_class = NeuralNetClassifier(
+        if loss_function is nn.CrossEntropyLoss:
+            estimator = NeuralNetClassifier
+        else:
+            from skorch import NeuralNetBinaryClassifier
+            estimator = NeuralNetBinaryClassifier
+            if loss_function is nn.BCELoss:
+                model.model.append(nn.Sigmoid())
+
+        model_class = estimator(
             model,
             max_epochs=epochs,
             lr=learning_rate,
@@ -488,139 +497,52 @@ def train_classifier(data_train: pd.DataFrame, list_param: list, list_param_save
 
 
     def calc_cov():
-        """ Кросс-объектная валидация """
+        """Кросс-объектная валидация по скважинам."""
         list_param = training_mask.resolve()
         if list_param is None:
             return
-
-        def get_obj_title(prof_well_index):
-            prof_id = prof_well_index.split('_')[0]
-            obj = session.query(GeoradarObject).join(Research).join(Profile).filter(Profile.id == prof_id).first()
-            return obj.title
-
-        def get_coordinates_x(prof_well_index):
-            well_id = int(prof_well_index.split('_')[1])
-            try:
-                return session.query(Well).filter(Well.id == well_id).first().x_coord
-            except AttributeError:
-                return None
-
-        def get_coordinates_y(prof_well_index):
-            well_id = int(prof_well_index.split('_')[1])
-            try:
-                return session.query(Well).filter(Well.id == well_id).first().y_coord
-            except AttributeError:
-                return None
-
-        data_train_cov = data_train.copy()
-        data_train_cov['obj_title'] = data_train_cov['prof_well_index'].apply(get_obj_title)
-        data_train_cov['x_coord'] = data_train_cov['prof_well_index'].apply(get_coordinates_x)
-        data_train_cov['y_coord'] = data_train_cov['prof_well_index'].apply(get_coordinates_y)
-
-        training_sample = np.array(data_train_cov[input_features(list_param)].values.tolist())
-
-        markup = np.array(sum(data_train[[mark]].values.tolist(), []))
-        groups = np.array(sum(data_train_cov[['obj_title']].values.tolist(), []))
-
-        pipeline = build_pipeline(markup, training_sample)
-        if pipeline is None:
+        if 'prof_well_index' not in data_train:
+            QtWidgets.QMessageBox.information(
+                Classifier, 'Проверка по объектам', 'Для проверки нужна разметка с привязкой к объектам.',
+            )
             return
-        _, model_class, model_name, pipe, _, _ = pipeline
 
-        # logo = LeaveOneGroupOut()
+        feature_names = input_features(list_param)
+        features = data_train[feature_names].to_numpy(dtype=float)
+        labels = tuple(list_marker)
+        samples, titles = get_cross_object_samples(data_train['prof_well_index'], MarkupMLP, analysis_id)
+        stack_vote = ui_cls.checkBox_stack_vote.isChecked()
+        model_name = (
+            ui_cls.buttonGroup_stack_vote.checkedButton().text() if stack_vote
+            else ui_cls.buttonGroup.checkedButton().text()
+        )
 
-        # Передаём groups и logo как cv
-        # scores = cross_val_score(pipe, training_sample, markup, cv=logo, groups=groups)
+        def predict_fold(X, y, train, test):
+            y_train, model, _, pipe, _, x_train = build_pipeline(y[train], X[train], interactive=False)
+            torch_model = not stack_vote and model_name == 'TORCH'
+            if torch_model:
+                codes = set_marks()
+                dtype = np.int64 if ui_cls.comboBox_loss_torch.currentText() == 'CrossEntropy' else np.float32
+                y_train = np.asarray([codes[label] for label in y_train], dtype=dtype)
+            pipe.fit(x_train, y_train, **spatial_fit_params(model, train, len(x_train)))
+            predicted = pipe.predict(X[test])
+            return np.asarray(labels)[predicted.astype(int)] if torch_model else predicted
 
-        scores = []
-        group_order = []
-        group_sizes = []
-        class_ratios = []
-        all_list = []
+        def progress(number, total, _title):
+            ui.progressBar.setMaximum(total)
+            ui.progressBar.setValue(number)
+            ui.progressBar.repaint()
 
-        ui.progressBar.setMaximum(len(set(list(groups))))
-        n_progress = 1
-        for train_idx, test_idx in LeaveOneGroupOut().split(training_sample, markup, groups):
-            ui.progressBar.setValue(n_progress)
-            start_time = datetime.datetime.now()
+        minimum = ui_cls.spinBox_cov_percent.value() / 100 if ui_cls.checkBox_cov_percent.isChecked() else 0
+        result = evaluate_cross_object(
+            features, data_train[mark].to_numpy(), samples, titles, predict_fold,
+            labels=labels, minimum_well_share=minimum, progress=progress,
+        )
+        show_work_window(CrossObjectReport(
+            result, model_name, classification=True, parent=Classifier,
+            uses_saved_predictions=any(name.startswith('model_') for name in feature_names),
+        ))
 
-            if ui_cls.checkBox_cov_percent.isChecked():
-                if len(test_idx) / len(markup) < ui_cls.spinBox_cov_percent.value() / 100:
-                    n_progress += 1
-                    continue
-
-            pipe.fit(training_sample[train_idx], markup[train_idx], **spatial_fit_params(model_class, train_idx))
-            score = pipe.score(training_sample[test_idx], markup[test_idx])
-            # scores.append(score)
-
-            test_group = np.unique(groups[test_idx])[0]
-            # group_order.append(test_group)
-
-            group_size = int(len(test_idx)/30) if len(test_idx)%30 == 0 else int(len(test_idx)/30) + 1
-            # group_sizes.append(group_size)
-
-            # Подсчёт классов
-            classes = list(set(list(markup)))
-            y_test = markup[test_idx]
-            counter = Counter(y_test)
-            count_0 = counter.get(classes[0], 0)
-            count_1 = counter.get(classes[1], 0)
-            total = count_0 + count_1
-
-            if total == 0:
-                ratio_str = "0.00/0.00"
-            else:
-                perc_0 = count_0 / total
-                perc_1 = count_1 / total
-                ratio_str = f"{perc_0:.2f}/{perc_1:.2f}"
-
-            all_list.append([score, test_group, group_size, ratio_str])
-
-            # class_ratios.append(ratio_str)
-            finish_time = datetime.datetime.now()
-            inter_time = finish_time - start_time
-            set_info(f'Качество "{test_group}": {score}. Время выполнения: {inter_time}, осталось: {(len(set(list(groups))) - n_progress) * inter_time}', 'blue')
-            n_progress += 1
-
-
-        # Сортируем по group_sizes
-
-        all_list = sorted(all_list, key=lambda x: x[2], reverse=True)
-        for i in all_list:
-            scores.append(i[0])
-            group_order.append(i[1])
-            group_sizes.append(i[2])
-            class_ratios.append(i[3])
-
-        # Создаём словарь: group -> score
-        group_to_score = dict(zip(group_order, scores))
-
-        # Добавляем столбец score для каждой строки по obj_title
-        data_train_cov['group_score'] = data_train_cov['obj_title'].map(group_to_score)
-
-        # Собираем подписи
-        labels = [f"{g}\n(n={s})\n{r}" for g, s, r in zip(group_order, group_sizes, class_ratios)]
-
-        # Рисуем график
-        plt.figure(figsize=(15, 12))
-        bars = plt.bar(range(len(scores)), scores, color='skyblue', edgecolor='black')
-
-        # Подписываем столбики снизу
-        plt.xticks(ticks=range(len(scores)), labels=labels, rotation=90, fontsize=12)
-
-        # Значения сверху столбиков
-        for i, bar in enumerate(bars):
-            yval = bar.get_height()
-            plt.text(bar.get_x() + bar.get_width() / 2, yval + 0.01, f'{yval:.2f}', ha='center', va='bottom')
-
-        plt.title(f'{model_name}\nMean: {np.mean(scores):.2f} Std: {np.std(scores):.2f}')
-        plt.ylabel('Score')
-        plt.ylim(0, 1.05)
-        plt.grid(axis='y', linestyle='--', alpha=0.7)
-        plt.tight_layout()
-        plt.show(block=False)
-
-        plot_groups_with_smoothed_hull(data_train_cov)
 
     def calc_model_class_by_cvw():
         """ Кросс-валидация по скважинам """
@@ -734,11 +656,11 @@ def train_classifier(data_train: pd.DataFrame, list_param: list, list_param_save
         if ui_cls.buttonGroup.checkedButton().text() == 'TORCH':
             labels = set_marks()
             labels_dict = {value: key for key, value in labels.items()}
-            markup_train = [labels[i] for i in markup_train]
-            markup_train = np.array(markup_train, dtype=np.float32)
-            markup_test = [labels[i] for i in markup_test]
-            markup_test = np.array(markup_test, dtype=np.float32)
-            pos_label = np.array([labels[i] for i in list_marker], dtype=np.float32)
+            criterion = getattr(model_class, 'criterion', None)
+            dtype = np.int64 if getattr(criterion, '__name__', '') == 'CrossEntropyLoss' else np.float32
+            markup_train = np.asarray([labels[i] for i in markup_train], dtype=dtype)
+            markup_test = np.asarray([labels[i] for i in markup_test], dtype=dtype)
+            pos_label = np.asarray([labels[i] for i in list_marker], dtype=dtype)
         else:
             pos_label = list_marker
 
@@ -915,14 +837,15 @@ def train_classifier(data_train: pd.DataFrame, list_param: list, list_param_save
                                      data_train, maket_id=maket_id)
 
 
-    def build_pipeline(markup_train, training_sample_train):
+    def build_pipeline(markup_train, training_sample_train, *, interactive=True):
         selected_model = ui_cls.buttonGroup.checkedButton().text()
         spatial_enabled = selected_model == 'LGBM' and ui_cls.doubleSpinBox_lgbm_spatial_loss.value() > 0
         if spatial_enabled and any((ui_cls.checkBox_stack_vote.isChecked(), ui_cls.checkBox_baggig.isChecked(),
                                     ui_cls.checkBox_calibr.isChecked())):
-            QtWidgets.QMessageBox.warning(
-                Classifier, 'Spatial loss', 'Spatial loss доступен для отдельной модели LGBM без калибровки.',
-            )
+            message = 'Spatial loss доступен для отдельной модели LGBM без калибровки.'
+            if not interactive:
+                raise ValueError(message)
+            QtWidgets.QMessageBox.warning(Classifier, 'Spatial loss', message)
             return None
         pipe_steps = []
         text_scaler = ''

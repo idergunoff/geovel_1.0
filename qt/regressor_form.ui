@@ -2027,7 +2027,7 @@
               <item row="0" column="0">
                <widget class="QCheckBox" name="checkBox_cov_percent">
                 <property name="toolTip">
-                 <string>Не брать объекты с малым количеством скважин</string>
+                 <string>Ограничить проверку малых объектов</string>
                 </property>
                 <property name="text">
                  <string/>
@@ -2037,7 +2037,7 @@
               <item row="0" column="1">
                <widget class="QSpinBox" name="spinBox_cov_percent">
                 <property name="toolTip">
-                 <string>Минимальный процент скважин для объекта для участия в расчётах</string>
+                 <string>Минимальная доля объекта в процентах. В COV считаются скважины, при генетическом отборе считаются измерения.</string>
                 </property>
                 <property name="minimum">
                  <number>1</number>
