@@ -74,6 +74,7 @@ def _classification_metrics(actual, wells, labels, predicted=None):
 def evaluate_cross_object(
     X, y, samples, object_titles, predict_fold, *,
     labels=None, minimum_well_share=0, progress=None, on_object_complete=None,
+    load_prediction=None, on_prediction=None,
 ):
     """Call predict_fold with training and test row positions.
 
@@ -141,8 +142,9 @@ def evaluate_cross_object(
                     row.note = 'В обучении только один класс'
                     continue
 
+            cached = load_prediction(object_id) if load_prediction is not None else None
             try:
-                predicted = np.asarray(predict_fold(X, y, train, test)).reshape(-1)
+                predicted = np.asarray(predict_fold(X, y, train, test) if cached is None else cached).reshape(-1)
                 if len(predicted) != len(test):
                     raise ValueError('Число прогнозов не совпадает с числом проверяемых измерений.')
                 if classification:
@@ -153,6 +155,8 @@ def evaluate_cross_object(
                     if not np.isfinite(predicted).all() or not np.isfinite(y[test]).all():
                         raise ValueError('Обнаружены неконечные значения в прогнозах или цели.')
             except Exception as error:
+                if cached is not None:
+                    raise ValueError(f'Повреждены сохранённые прогнозы объекта {object_titles[object_id]}.') from error
                 LOGGER.exception('Cross-object validation failed for object %s', object_id)
                 row.note = f'Ошибка фолда · {error or type(error).__name__}'
                 continue
@@ -162,6 +166,8 @@ def evaluate_cross_object(
                 row.score, row.classes = _classification_metrics(y[test], wells[test], labels, predicted)
             else:
                 row.score = float(np.average(np.abs(y[test] - predicted), weights=_weights(wells[test])))
+            if on_prediction is not None and cached is None:
+                on_prediction(object_id, predicted)
             test_positions.append(test)
             predictions.append(predicted)
         finally:

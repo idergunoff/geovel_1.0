@@ -11,10 +11,9 @@ import pytest
 from sklearn.base import clone
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import StratifiedKFold, cross_validate
-from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import Normalizer, PowerTransformer, StandardScaler
 
-from geochem_preprocessing import ComponentSelector
+from training_pipelines import ClassifierPipeline
 from qt.l1_controls import configure_l1_controls
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,18 +49,22 @@ def classifier(mode, power=False):
     ui.buttonGroup = SimpleNamespace(checkedButton=lambda: SimpleNamespace(text=lambda: 'LR'))
     selected = ['Ag', 'Au']
     scope = dict(ui_cls=ui, type_case='geochem', training_mask=SimpleNamespace(resolve=lambda: selected),
-                 all_components=['Au', 'Ag', 'Cu'], np=np, Normalizer=Normalizer,
-                 PowerTransformer=PowerTransformer, StandardScaler=StandardScaler,
-                 ComponentSelector=ComponentSelector, Pipeline=Pipeline,
-                 choice_model_classifier=lambda *_: (LogisticRegression(), 'LR'))
-    load_functions('classification_func.py', {'input_features', 'build_pipeline'}, scope)
+                 all_components=['Au', 'Ag', 'Cu'])
+    load_functions('classification_func.py', {'input_features'}, scope)
+
+    def component_indices():
+        required = scope['input_features'](selected)
+        return tuple(required.index(name) for name in selected), selected
+
+    builder = ClassifierPipeline(ui, component_indices=component_indices)
+    builder.choose = lambda *_, **__: (LogisticRegression(), 'LR')
     data = pd.DataFrame({'Au': [2., 4., 3., 8., 6., 7., 4., 10.],
                          'Ag': [3., 8., 2., 3., 7., 9., 12., 14.],
                          'Cu': [95., 12., 15., 10., 20., 9., 8., 3.]})
     required = scope['input_features'](selected)
     x = data[required].to_numpy()
     y = np.array([0] * 4 + [1] * 4)
-    _, _, _, pipe, text, _ = scope['build_pipeline'](y, x)
+    _, _, _, pipe, text, _ = builder.build(y, x)
     return pipe, text, x, y, required
 
 

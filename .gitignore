@@ -10,5 +10,8 @@ pycache/
 .venv/
 .venv310/
 
+# Local COV research queue and results
+geovel_db_cov.sqlite*
+
 # Generated core-description DOCX contract fixtures
 /tests/fixtures/core_description/generated/

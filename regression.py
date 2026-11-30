@@ -8,7 +8,8 @@ from pandas.core.common import random_state
 from scipy.cluster.vq import kmeans
 
 from draw import draw_radarogram, draw_formation, draw_fill, draw_fake
-from cross_object_validation import evaluate_cross_object
+from training_pipelines import RegressionPipeline, ModelOptionsError
+from training_torch import DenseModel as RegressionModel
 from func import *
 from feature_mask_evaluator import FeatureMaskEvaluator, ScoreEarlyStopping, build_seed_masks
 from spatial_lgbm import SpatialLGBMRegressor, configure_spatial_lgbm, spatial_cv_params, spatial_training_note
@@ -20,7 +21,7 @@ from krige import draw_map
 from random_param_reg import push_random_param_reg
 from feature_selection import *
 from qt.regression_target_wizard import RegressionTargetWizard, WizardCandidate
-from qt.cross_object_report import CrossObjectReport, cross_object_info_progress
+from qt.cov_research_window import add_cov_enqueue_button, cov_controller
 
 _regression_target_check_dialog = None
 
@@ -83,39 +84,6 @@ def calc_object_training_well_distance_regmod():
     set_info(_format_min_reg_distance(points, f'объекта {get_object_name()}'), 'blue')
 
 
-""" Структура модели PyTorch """
-class RegressionModel(nn.Module):
-    def __init__(self, input_dim, output_dim, hidden_units, dropout_rate, activation_fn):
-        super(RegressionModel, self).__init__()
-
-        layers = []
-        current_input_dim = input_dim
-
-        activation_dict = {
-            'relu': nn.ReLU(),
-            'sigmoid': nn.Sigmoid(),
-            'tanh': nn.Tanh(),
-            'leaky_relu': nn.LeakyReLU()
-        }
-
-        if activation_fn not in activation_dict:
-            raise ValueError(f"Unsupported activation function: {activation_fn}")
-
-        activation_layer = activation_dict[activation_fn]
-
-        for units in hidden_units:
-            layers.append(nn.Linear(current_input_dim, units))
-            layers.append(activation_layer)
-            layers.append(nn.Dropout(dropout_rate))
-            current_input_dim = units
-
-        layers.append(nn.Linear(current_input_dim, output_dim))
-
-        self.model = nn.Sequential(*layers)
-
-    def forward(self, x):
-        x = x.float()
-        return self.model(x).squeeze(1).float()
 
 
 def rename_model_reg():
@@ -1196,6 +1164,7 @@ def add_param_list_reg():
 def train_regression_model():
     """ Расчет регрессионной модели """
     analysis_id = get_regmod_id()
+    analysis_title = get_regmod_title()
     except_signal = ui.lineEdit_signal_except_reg.text()
     except_crl = ui.lineEdit_crl_except_reg.text()
     data_train, list_param_name = build_table_train(True, 'regmod')
@@ -1255,7 +1224,7 @@ def train_regression_model():
     Regressor = QtWidgets.QDialog()
     ui_r = Ui_RegressorForm()
     ui_r.setupUi(Regressor)
-    Regressor.setWindowTitle(f'{Regressor.windowTitle()} — {get_regmod_title()}')
+    Regressor.setWindowTitle(f'{Regressor.windowTitle()} — {analysis_title}')
     training_mask = TrainingFeatureMask(
         list_param_reg, data_train.columns, ui_r.checkBox_mask_param, ui_r.listWidget_mask_param,
         get_list_param_by_mask,
@@ -1274,350 +1243,8 @@ def train_regression_model():
 
     update_list_saved_mask()
 
-    def build_torch_model(training_sample_train, *, input_dim=None):
-        """ Сбор модели PyTorch """
-
-        require_torch_stack()
-        output_dim = 1
-
-        epochs = ui_r.spinBox_epochs_torch.value()
-        learning_rate = ui_r.doubleSpinBox_lr_torch.value()
-        hidden_units = list(map(int, ui_r.lineEdit_layers_torch.text().split()))
-        dropout_rate = ui_r.doubleSpinBox_dropout_torch.value()
-        weight_decay = ui_r.doubleSpinBox_decay_torch.value()
-
-        if ui_r.comboBox_activation_torch.currentText() == 'ReLU':
-            activation_function = 'relu'
-        elif ui_r.comboBox_activation_torch.currentText() == 'Sigmoid':
-            activation_function = 'sigmoid'
-        elif ui_r.comboBox_activation_torch.currentText() == 'Tanh':
-            activation_function = 'tanh'
-
-        if ui_r.comboBox_optimizer_torch.currentText() == 'Adam':
-            optimizer = torch.optim.Adam
-        elif ui_r.comboBox_optimizer_torch.currentText() == 'SGD':
-            optimizer = torch.optim.SGD
-
-        if ui_r.comboBox_loss_torch.currentText() == 'MSE':
-            loss_function = nn.MSELoss
-        elif ui_r.comboBox_loss_torch.currentText() == 'MAE':
-            loss_function = nn.L1Loss
-        elif ui_r.comboBox_loss_torch.currentText() == 'HuberLoss':
-            loss_function = nn.HuberLoss
-        elif ui_r.comboBox_loss_torch.currentText() == 'SmoothL1Loss':
-            loss_function = nn.SmoothL1Loss
-
-        patience = 0
-        early_stopping_flag = False
-        if ui_r.checkBox_estop_torch.isChecked():
-            early_stopping_flag = True
-            patience = ui_r.spinBox_stop_patience.value()
-
-        early_stopping = EarlyStopping(
-            monitor='valid_loss',
-            patience=patience,
-            threshold=1e-4,
-            threshold_mode='rel',
-            lower_is_better=True,
-        )
-        if input_dim is None:
-            input_dim = np.asarray(training_sample_train).shape[1]
-            if ui_r.checkBox_pca.isChecked():
-                input_dim = ui_r.spinBox_pca.value()
-                if ui_r.checkBox_pca_mle.isChecked():
-                    input_dim = PCA(n_components='mle', random_state=0).fit(training_sample_train).n_components_
-
-        model = RegressionModel(input_dim, output_dim, hidden_units, dropout_rate, activation_function)
-
-        model_class = NeuralNetRegressor(
-            model,
-            max_epochs=epochs,
-            lr=learning_rate,
-            optimizer=optimizer,
-            criterion=loss_function,
-            optimizer__weight_decay=weight_decay,
-            iterator_train__batch_size=32,
-            callbacks=[early_stopping] if early_stopping_flag else None,
-            train_split=ValidSplit(cv=5),
-            verbose=0
-        )
-
-        text_model = '*** TORCH NN *** \n' + 'learning_rate: ' + str(learning_rate) + '\nhidden units: ' + str(
-            hidden_units) + '\nweight decay: ' + str(weight_decay) + '\ndropout rate: ' + str(dropout_rate) + \
-                     '\nactivation_func: ' + activation_function + '\noptimizer: ' + \
-                     ui_r.comboBox_optimizer_torch.currentText() + '\ncriterion: ' + \
-                     ui_r.comboBox_loss_torch.currentText() + '\nepochs: ' + str(epochs)
-
-        return model_class, text_model
-
-
-    def choice_model_regressor(model, x_train):
-        """ Выбор модели регрессии """
-        if model == 'MLPR':
-            model_reg = MLPRegressor(
-                hidden_layer_sizes=tuple(map(int, ui_r.lineEdit_layer_mlp.text().split())),
-                activation=ui_r.comboBox_activation_mlp.currentText(),
-                solver=ui_r.comboBox_solvar_mlp.currentText(),
-                alpha=ui_r.doubleSpinBox_alpha_mlp.value(),
-                learning_rate_init=ui_r.doubleSpinBox_lr_mlp.value(),
-                max_iter=5000,
-                early_stopping=ui_r.checkBox_e_stop_mlp.isChecked(),
-                validation_fraction=ui_r.doubleSpinBox_valid_mlp.value(),
-                random_state=0
-            )
-            text_model = (
-                f'**MLPR**: \n'
-                f'hidden_layer_sizes: ({",".join(map(str, tuple(map(int, ui_r.lineEdit_layer_mlp.text().split()))))}), '
-                f'\nactivation: {ui_r.comboBox_activation_mlp.currentText()}, '
-                f'\nsolver: {ui_r.comboBox_solvar_mlp.currentText()}, '
-                f'\nalpha: {round(ui_r.doubleSpinBox_alpha_mlp.value(), 2)}, '
-                f'\nlearning_rate: {round(ui_r.doubleSpinBox_lr_mlp.value(), 2)}'
-                f'\n{"early stopping, " if ui_r.checkBox_e_stop_mlp.isChecked() else ""}'
-                f'\nvalidation_fraction: {round(ui_r.doubleSpinBox_valid_mlp.value(), 2)}'
-            )
-
-        elif model == 'KNNR':
-            n_knn = ui_r.spinBox_neighbors.value()
-            weights_knn = 'distance' if ui_r.checkBox_knn_weights.isChecked() else 'uniform'
-            model_reg = KNeighborsRegressor(n_neighbors=n_knn, weights=weights_knn, algorithm='auto')
-            text_model = f'**KNNR**: \nn_neighbors: {n_knn}, \nweights: {weights_knn}, '
-
-        elif model == 'GBR':
-            est = ui_r.spinBox_n_estimators_gbr.value()
-            l_rate = ui_r.doubleSpinBox_learning_rate_gbr.value()
-            model_reg = GradientBoostingRegressor(n_estimators=est,
-                                                  learning_rate=l_rate,
-                                                  max_depth=ui_r.spinBox_depth_gbr.value(),
-                                                  min_samples_split=ui_r.spinBox_min_sample_split_gbr.value(),
-                                                  min_samples_leaf=ui_r.spinBox_min_sample_leaf_gbr.value(),
-                                                  subsample=ui_r.doubleSpinBox_subsample_gbr.value(),
-                                                  random_state=0)
-            text_model = f'**GBR**: \nn estimators: {round(est, 2)}, \nlearning rate: {round(l_rate, 2)}, ' \
-                         f'max_depth: {ui_r.spinBox_depth_gbr.value()}, \nmin_samples_split: ' \
-                         f'{ui_r.spinBox_min_sample_split_gbr.value()}, \nmin_samples_leaf: ' \
-                         f'{ui_r.spinBox_min_sample_leaf_gbr.value()} \nsubsample: ' \
-                         f'{round(ui_r.doubleSpinBox_subsample_gbr.value(), 2)}, '
-
-        elif model == 'LR':
-            model_reg = LinearRegression(fit_intercept=ui_r.checkBox_fit_intercept.isChecked())
-            text_model = f'**LR**: \nfit_intercept: {"on" if ui_r.checkBox_fit_intercept.isChecked() else "off"}, '
-
-        elif model == 'DTR':
-            spl = 'random' if ui_r.checkBox_splitter_rnd.isChecked() else 'best'
-            model_reg = DecisionTreeRegressor(splitter=spl, random_state=0)
-            text_model = f'**DTR**: \nsplitter: {spl}, '
-
-        elif model == 'RFR':
-            model_reg = RandomForestRegressor(n_estimators=ui_r.spinBox_rfr_n.value(),
-                                              max_depth=ui_r.spinBox_depth_rfr.value(),
-                                              min_samples_split=ui_r.spinBox_min_sample_split.value(),
-                                              min_samples_leaf=ui_r.spinBox_min_sample_leaf.value(),
-                                              max_features=ui_r.comboBox_max_features_rfr.currentText(),
-                                              oob_score=True, random_state=0, n_jobs=-1)
-            text_model = f'**RFR**: \nn estimators: {ui_r.spinBox_rfr_n.value()}, ' \
-                         f'\nmax_depth: {ui_r.spinBox_depth_rfr.value()},' \
-                         f'\nmin_samples_split: {ui_r.spinBox_min_sample_split.value()}, ' \
-                         f'\nmin_samples_leaf: {ui_r.spinBox_min_sample_leaf.value()}, ' \
-                         f'\nmax_features: {ui_r.comboBox_max_features_rfr.currentText()}, '
-
-        elif model == 'ABR':
-            model_reg = AdaBoostRegressor(n_estimators=ui_r.spinBox_rfr_n.value(), random_state=0)
-            text_model = f'**ABR**: \nn estimators: {ui_r.spinBox_rfr_n.value()}, '
-
-        elif model == 'ETR':
-            model_reg = ExtraTreesRegressor(n_estimators=ui_r.spinBox_rfr_n.value(), bootstrap=True, oob_score=True, random_state=0, n_jobs=-1)
-            text_model = f'**ETR**: \nn estimators: {ui_r.spinBox_rfr_n.value()}, '
-
-        elif model == 'GPR':
-            constant = ui_r.doubleSpinBox_gpr_const.value()
-            scale = ui_r.doubleSpinBox_gpr_scale.value()
-            n_restart_optimization = ui_r.spinBox_gpr_n_restart.value()
-            kernel = ConstantKernel(constant) * RBF(scale)
-            model_reg = GaussianProcessRegressor(
-                kernel=kernel,
-                alpha=ui_r.doubleSpinBox_gpr_alpha.value(),
-                n_restarts_optimizer=n_restart_optimization,
-                random_state=0
-                )
-            text_model = (f'**GPR**: '
-                          f'\nkernal: {kernel}, '
-                          f'\nscale: {round(scale, 3)}, '
-                          f'\nconstant: {round(constant, 3)}, '
-                          f'\nn restart: {n_restart_optimization} ,')
-
-        elif model == 'SVR':
-            model_reg = SVR(kernel=ui_r.comboBox_svr_kernel.currentText(), C=ui_r.doubleSpinBox_svr_c.value(),
-                            epsilon=ui_r.doubleSpinBox_epsilon_svr.value())
-            text_model = (f'**SVR**: \nkernel: {ui_r.comboBox_svr_kernel.currentText()}, '
-                          f'\nC: {round(ui_r.doubleSpinBox_svr_c.value(), 2)}, '
-                          f'\nepsilon: {round(ui_r.doubleSpinBox_epsilon_svr.value(), 2)}')
-
-        elif model == 'EN':
-            model_reg = ElasticNet(
-                alpha=ui_r.doubleSpinBox_alpha.value(),
-                l1_ratio=ui_r.doubleSpinBox_l1_ratio.value(),
-                random_state=0
-            )
-            text_model = (f'**EN**: \nalpha: {round(ui_r.doubleSpinBox_alpha.value(), 2)}, '
-                          f'\nl1_ratio: {round(ui_r.doubleSpinBox_l1_ratio.value(), 2)}, ')
-
-        elif model == 'LSS':
-            model_reg = Lasso(alpha=ui_r.doubleSpinBox_alpha.value(), random_state=0)
-            text_model = f'**LSS**: \nalpha: {round(ui_r.doubleSpinBox_alpha.value(), 2)}, '
-
-        elif model == 'XGB':
-            model_reg = XGBRegressor(n_estimators=ui_r.spinBox_n_estimators_xgb.value(),
-                                     learning_rate=ui_r.doubleSpinBox_learning_rate_xgb.value(),
-                                     max_depth=ui_r.spinBox_depth_xgb.value(),
-                                     alpha=ui_r.doubleSpinBox_alpha_xgb.value(), booster='gbtree', random_state=0)
-            text_model = f'**XGB**: \nn estimators: {ui_r.spinBox_n_estimators_xgb.value()}, ' \
-                         f'\nlearning_rate: {ui_r.doubleSpinBox_learning_rate_xgb.value()}, ' \
-                         f'\nmax_depth: {ui_r.spinBox_depth_xgb.value()} \nalpha: {ui_r.doubleSpinBox_alpha_xgb.value()}'
-
-        elif model == 'LGBM':
-            model_reg = lgb.LGBMRegressor(
-                objective='regression',
-                verbosity=-1,
-                boosting_type='gbdt',
-                reg_alpha=ui_r.doubleSpinBox_l1_lgbm.value(),
-                reg_lambda=ui_r.doubleSpinBox_l2_lgbm.value(),
-                num_leaves=ui_r.spinBox_lgbm_num_leaves.value(),
-                colsample_bytree=ui_r.doubleSpinBox_lgbm_feature.value(),
-                subsample=ui_r.doubleSpinBox_lgbm_subsample.value(),
-                subsample_freq=ui_r.spinBox_lgbm_sub_freq.value(),
-                min_child_samples=ui_r.spinBox_lgbm_child.value(),
-                learning_rate=ui_r.doubleSpinBox_lr_lgbm.value(),
-                n_estimators=ui_r.spinBox_estim_lgbm.value(),
-            )
-
-            text_model = f'**LGBM**: \nlambda_1: {ui_r.doubleSpinBox_l1_lgbm.value()}, ' \
-                         f'\nlambda_2: {ui_r.doubleSpinBox_l2_lgbm.value()}, ' \
-                         f'\nnum_leaves: {ui_r.spinBox_lgbm_num_leaves.value()}, ' \
-                         f'\nfeature_fraction: {ui_r.doubleSpinBox_lgbm_feature.value()}, ' \
-                         f'\nsubsample: {ui_r.doubleSpinBox_lgbm_subsample.value()}, ' \
-                         f'\nsubsample_freq: {ui_r.spinBox_lgbm_sub_freq.value()}, ' \
-                         f'\nmin_child_samples: {ui_r.spinBox_lgbm_child.value()}, ' \
-                         f'\nlearning_rate: {ui_r.doubleSpinBox_lr_lgbm.value()}, ' \
-                         f'\nn_estimators: {ui_r.spinBox_estim_lgbm.value()}'
-            model_reg, text_spatial = configure_spatial_lgbm(model_reg, ui_r)
-            text_model += text_spatial
-
-        elif model == 'TORCH':
-            model_reg, text_model = build_torch_model(x_train)
-
-        else:
-            model_reg = QuadraticDiscriminantAnalysis()
-            text_model = ''
-
-        return model_reg, text_model
-
-
-    def build_stacking_voting_model(x_train):
-        """ Построить модель стекинга """
-        estimators, list_model = [], []
-
-        if ui_r.checkBox_stv_mlpr.isChecked():
-            mlpr = MLPRegressor(
-                hidden_layer_sizes=tuple(map(int, ui_r.lineEdit_layer_mlp.text().split())),
-                activation=ui_r.comboBox_activation_mlp.currentText(),
-                solver=ui_r.comboBox_solvar_mlp.currentText(),
-                alpha=ui_r.doubleSpinBox_alpha_mlp.value(),
-                max_iter=5000,
-                early_stopping=ui_r.checkBox_e_stop_mlp.isChecked(),
-                validation_fraction=ui_r.doubleSpinBox_valid_mlp.value(),
-                random_state=0
-            )
-            estimators.append(('mlpr', mlpr))
-            list_model.append('mlpr')
-
-        if ui_r.checkBox_stv_knnr.isChecked():
-            n_knn = ui_r.spinBox_neighbors.value()
-            weights_knn = 'distance' if ui_r.checkBox_knn_weights.isChecked() else 'uniform'
-            knnr = KNeighborsRegressor(n_neighbors=n_knn, weights=weights_knn, algorithm='auto')
-            estimators.append(('knnr', knnr))
-            list_model.append('knnr')
-
-        if ui_r.checkBox_stv_gbr.isChecked():
-            est = ui_r.spinBox_n_estimators.value()
-            l_rate = ui_r.doubleSpinBox_learning_rate.value()
-            gbr = GradientBoostingRegressor(n_estimators=est, learning_rate=l_rate, random_state=0)
-            estimators.append(('gbr', gbr))
-            list_model.append('gbr')
-
-        if ui_r.checkBox_stv_dtr.isChecked():
-            spl = 'random' if ui_r.checkBox_splitter_rnd.isChecked() else 'best'
-            dtr = DecisionTreeRegressor(splitter=spl, random_state=0)
-            estimators.append(('dtr', dtr))
-            list_model.append('dtr')
-
-        if ui_r.checkBox_stv_rfr.isChecked():
-            rfr = RandomForestRegressor(n_estimators=ui_r.spinBox_rfr_n.value(), oob_score=True, random_state=0, n_jobs=-1)
-            estimators.append(('rfr', rfr))
-            list_model.append('rfr')
-
-        if ui_r.checkBox_stv_abr.isChecked():
-            abr = AdaBoostRegressor(n_estimators=ui_r.spinBox_rfr_n.value(), random_state=0)
-            estimators.append(('abr', abr))
-
-        if ui_r.checkBox_stv_etr.isChecked():
-            etr = ExtraTreesRegressor(n_estimators=ui_r.spinBox_rfr_n.value(), bootstrap=True, oob_score=True, random_state=0, n_jobs=-1)
-            estimators.append(('etr', etr))
-            list_model.append('etr')
-
-        if ui_r.checkBox_stv_gpr.isChecked():
-            gpc_kernel_width = ui_r.doubleSpinBox_gpc_wigth.value()
-            gpc_kernel_scale = ui_r.doubleSpinBox_gpc_scale.value()
-            n_restart_optimization = ui_r.spinBox_gpc_n_restart.value()
-            kernel = gpc_kernel_scale * RBF(gpc_kernel_width)
-            gpr = GaussianProcessRegressor(
-                kernel=kernel,
-                n_restarts_optimizer=n_restart_optimization,
-                random_state=0
-            )
-            estimators.append(('gpr', gpr))
-            list_model.append('gpr')
-
-        if ui_r.checkBox_stv_svr.isChecked():
-            svr = SVR(kernel=ui_r.comboBox_svr_kernel.currentText(),
-                      C=ui_r.doubleSpinBox_svr_c.value())
-            estimators.append(('svr', svr))
-            list_model.append('svr')
-
-        if ui_r.checkBox_stv_lr.isChecked():
-            lr = LinearRegression(fit_intercept=ui_r.checkBox_fit_intercept.isChecked())
-            estimators.append(('lr', lr))
-            list_model.append('lr')
-
-        if ui_r.checkBox_stv_en.isChecked():
-            en = ElasticNet(
-                alpha=ui_r.doubleSpinBox_alpha.value(),
-                l1_ratio=ui_r.doubleSpinBox_l1_ratio.value(),
-                random_state=0
-            )
-            estimators.append(('en', en))
-            list_model.append('en')
-
-        if ui_r.checkBox_stv_lasso.isChecked():
-            lss = Lasso(alpha=ui_r.doubleSpinBox_alpha.value(), random_state=0)
-            estimators.append(('lss', lss))
-            list_model.append('lss')
-
-        list_model_text = ', '.join(list_model)
-
-        if ui_r.buttonGroup_stack_vote.checkedButton().text() == 'Voting':
-            model_class = VotingRegressor(estimators=estimators, n_jobs=-1)
-            text_model = f'**Voting**: \n({list_model_text})\n'
-            model_name = 'VOT'
-        else:
-            final_name = ui_r.buttonGroup.checkedButton().text()
-            if final_name == 'TORCH':
-                final_model, final_text_model = build_torch_model(x_train, input_dim=len(estimators))
-            else:
-                final_model, final_text_model = choice_model_regressor(final_name, x_train)
-            model_class = StackingRegressor(estimators=estimators, final_estimator=final_model, n_jobs=-1)
-            text_model = f'**Stacking**:\nFinal estimator: {final_text_model}\n({list_model_text})\n'
-            model_name = 'STACK'
-        return model_class, text_model, model_name
+    pipeline_builder = RegressionPipeline(ui_r)
+    choice_model_regressor = pipeline_builder.choose
 
 
     def calc_searched_param_model(trial, ui_rs, x_train, y_train, x_test, y_test, train_rows):
@@ -2168,63 +1795,13 @@ def train_regression_model():
         show_work_window(RandomSearchReg)
 
     def build_regression_pipeline(x_train, *, interactive=True):
-        # Нормализация данных
-        text_scaler = ''
-
-        pipe_steps = []
-        if ui_r.checkBox_stdscaler_reg.isChecked():
-            std_scaler = StandardScaler()
-            pipe_steps.append(('std_scaler', std_scaler))
-            text_scaler += '\nStandardScaler'
-        if ui_r.checkBox_robscaler_reg.isChecked():
-            robust_scaler = RobustScaler()
-            pipe_steps.append(('robust_scaler', robust_scaler))
-            text_scaler += '\nRobustScaler'
-        if ui_r.checkBox_mnmxscaler_reg.isChecked():
-            minmax_scaler = MinMaxScaler()
-            pipe_steps.append(('minmax_scaler', minmax_scaler))
-            text_scaler += '\nMinMaxScaler'
-        if ui_r.checkBox_mxabsscaler_reg.isChecked():
-            maxabs_scaler = MaxAbsScaler()
-            pipe_steps.append(('maxabs_scaler', maxabs_scaler))
-            text_scaler += '\nMaxAbsScaler'
-
-        if ui_r.checkBox_pca.isChecked():
-            n_comp = 'mle' if ui_r.checkBox_pca_mle.isChecked() else ui_r.spinBox_pca.value()
-            pca = PCA(n_components=n_comp, random_state=0)
-            pipe_steps.append(('pca', pca))
-        text_pca = f'\nPCA: n_components={n_comp}' if ui_r.checkBox_pca.isChecked() else ''
-
-        selected_model = ui_r.buttonGroup.checkedButton().text()
-        if (
-            selected_model == 'LGBM'
-            and ui_r.doubleSpinBox_lgbm_spatial_loss.value()
-            and (ui_r.checkBox_stack_vote.isChecked() or ui_r.checkBox_baggig.isChecked())
-        ):
-            message = 'Spatial loss доступен при обучении отдельной модели LGBM.'
+        try:
+            return pipeline_builder.build(x_train)
+        except ModelOptionsError as error:
             if not interactive:
-                raise ValueError(message)
-            QtWidgets.QMessageBox.warning(Regressor, 'Spatial loss', message)
+                raise
+            QtWidgets.QMessageBox.warning(Regressor, 'Spatial loss', str(error))
             return None
-
-        if ui_r.checkBox_stack_vote.isChecked():
-            model_class, text_model, model_name = build_stacking_voting_model(x_train)
-        else:
-            model_name = selected_model
-            model_class, text_model = choice_model_regressor(model_name, x_train)
-
-        if ui_r.checkBox_baggig.isChecked():
-            model_class = BaggingRegressor(estimator=model_class, n_estimators=ui_r.spinBox_bagging.value(),
-                                            random_state=0, n_jobs=-1)
-        bagging_text = f'\nBagging: n_estimators={ui_r.spinBox_bagging.value()}' if ui_r.checkBox_baggig.isChecked() else ''
-
-        text_model += text_scaler
-        text_model += text_pca
-        text_model += bagging_text
-
-        pipe_steps.append(('model', model_class))
-        pipe = Pipeline(pipe_steps)
-        return pipe, model_name, text_model
 
 
     def calc_model_reg():
@@ -2420,40 +1997,18 @@ def train_regression_model():
         show_work_window(Form_PDP)
 
 
-    def calc_cov():
-        """Кросс-объектная валидация по скважинам."""
-        list_param_reg = training_mask.resolve()
-        if list_param_reg is None:
+    def calc_cov(*, immediate=True):
+        selected = training_mask.resolve()
+        if selected is None:
             return
-
-        features = data_train[list_param_reg].to_numpy(dtype=float)
-        samples, titles, well_locations = get_cross_object_samples(data_train['prof_well_index'], MarkupReg, analysis_id)
-        model_name = (
-            ui_r.buttonGroup_stack_vote.checkedButton().text() if ui_r.checkBox_stack_vote.isChecked()
-            else ui_r.buttonGroup.checkedButton().text()
-        )
-
-        def predict_fold(X, y, train, test):
-            pipe, _, _ = build_regression_pipeline(X[train], interactive=False)
-            model = pipe.named_steps['model']
-            pipe.fit(X[train], y[train].astype(np.float32), **spatial_fit_params(model, train))
-            return pipe.predict(X[test])
-
-        def progress(number, total, _title):
-            ui.progressBar.setMaximum(total)
-            ui.progressBar.setValue(number)
-            ui.progressBar.repaint()
-
-        minimum = ui_r.spinBox_cov_percent.value() / 100 if ui_r.checkBox_cov_percent.isChecked() else 0
-        result = evaluate_cross_object(
-            features, data_train['target_value'].to_numpy(), samples, titles, predict_fold,
-            minimum_well_share=minimum, progress=progress,
-            on_object_complete=cross_object_info_progress(set_info, ui.info, classification=False),
-        )
-        show_work_window(CrossObjectReport(
-            result, model_name, classification=False, well_locations=well_locations, parent=Regressor,
-            uses_saved_predictions=any(name.startswith('model_') for name in list_param_reg),
-        ))
+        try:
+            research = prepare_cov_research(
+                data_train, selected, 'target_value', MarkupReg, analysis_id,
+                analysis_title, ui_r,
+            )
+            cov_controller(MainWindow, set_info, ui.info).submit(research, immediate=immediate)
+        except (ValueError, ImportError, OSError) as error:
+            QtWidgets.QMessageBox.warning(Regressor, 'Проверка по объектам', str(error))
 
     def calc_model_regression_by_cvw():
         """ Кросс-валидация по скважинам """
@@ -3493,7 +3048,8 @@ def train_regression_model():
     ui_r.pushButton_random_param.clicked.connect(Regressor.close)
     ui_r.pushButton_random_param.clicked.connect(push_random_param_reg)
     ui_r.pushButton_feature_selection.clicked.connect(call_feature_selection)
-    ui_r.pushButton_cov.clicked.connect(calc_cov)
+    ui_r.pushButton_cov.clicked.connect(lambda: calc_cov())
+    add_cov_enqueue_button(ui_r.gridLayout_103, lambda: calc_cov(immediate=False))
     ui_r.pushButton_gen_alg.clicked.connect(genetic_algorithm)
     ui_r.pushButton_cvw.clicked.connect(calc_model_regression_by_cvw)
     from app_settings import bind_form

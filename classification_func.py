@@ -6,9 +6,9 @@ import numpy as np
 import pickle
 import matplotlib.pyplot as plt
 from sklearn.model_selection import cross_validate
-from sklearn.preprocessing import FunctionTransformer, PowerTransformer
 
-from cross_object_validation import evaluate_cross_object
+from training_pipelines import ClassifierPipeline, ModelOptionsError
+from training_torch import DenseModel as Model
 from func import *
 
 from build_table import *
@@ -16,51 +16,16 @@ from random_search import push_random_search
 from random_param import push_random_param
 from feature_selection import *
 from feature_mask_evaluator import FeatureMaskEvaluator, ScoreEarlyStopping, build_seed_masks
-from spatial_lgbm import (SpatialLGBMClassifier, build_lgbm_classifier, classifier_spatial_fit_params,
-                          configure_spatial_lgbm, spatial_cv_params, spatial_training_note)
+from spatial_lgbm import (SpatialLGBMClassifier, classifier_spatial_fit_params,
+                          spatial_cv_params, spatial_training_note)
 from training_feature_mask import TrainingFeatureMask
-from geochem_preprocessing import ComponentSelector
 from qt.l1_controls import configure_l1_controls
-from qt.cross_object_report import CrossObjectReport, cross_object_info_progress
+from qt.cov_research_window import add_cov_enqueue_button, cov_controller
 
 LOGGER = logging.getLogger(__name__)
 
 
 
-""" Класс модели PyTorch"""
-class Model(nn.Module):
-    def __init__(self, input_dim, output_dim, hidden_units, dropout_rate, activation_fn):
-        super(Model, self).__init__()
-
-        layers = []
-        current_input_dim = input_dim
-
-        # Словарь функций активации для простоты использования
-        activation_dict = {
-            'relu': nn.ReLU(),
-            'sigmoid': nn.Sigmoid(),
-            'tanh': nn.Tanh(),
-            'leaky_relu': nn.LeakyReLU()
-        }
-
-        if activation_fn not in activation_dict:
-            raise ValueError(f"Unsupported activation function: {activation_fn}")
-
-        activation_layer = activation_dict[activation_fn]
-
-        for units in hidden_units:
-            layers.append(nn.Linear(current_input_dim, units))
-            layers.append(activation_layer)
-            layers.append(nn.Dropout(dropout_rate))
-            current_input_dim = units
-
-        layers.append(nn.Linear(current_input_dim, output_dim))
-
-        self.model = nn.Sequential(*layers)
-
-    def forward(self, x):
-        x = x.float()
-        return self.model(x).squeeze(1).float()
 
 
 
@@ -96,6 +61,7 @@ def train_classifier(data_train: pd.DataFrame, list_param: list, list_param_save
 
     # Используем vectorized операции вместо циклов
     analysis_id = get_MLP_id() if type_case == 'georadar' else None
+    analysis_title = get_mlp_title() if type_case == 'georadar' else ''
     maket_id = get_maket_id() if type_case == 'geochem' else None
     if type_case == 'georadar':
         except_signal = ui.lineEdit_signal_except.text()
@@ -191,284 +157,14 @@ def train_classifier(data_train: pd.DataFrame, list_param: list, list_param_save
             ui_cls.listWidget_mask_param.addItem(item)
 
 
-    def build_torch_model(training_sample_train):
-        """ Сборка модели PyTorch"""
+    def component_indices():
+        selected = training_mask.resolve()
+        required = input_features(selected)
+        return tuple(required.index(name) for name in selected), selected
 
-        require_torch_stack()
-        output_dim = 1
-
-        epochs = ui_cls.spinBox_epochs_torch.value()
-        learning_rate = ui_cls.doubleSpinBox_lr_torch.value()
-        hidden_units = list(map(int, ui_cls.lineEdit_layers_torch.text().split()))
-        dropout_rate = ui_cls.doubleSpinBox_dropout_torch.value()
-        weight_decay = ui_cls.doubleSpinBox_decay_torch.value()
-
-        if ui_cls.comboBox_activation_torch.currentText() == 'ReLU':
-            activation_function = 'relu'
-        elif ui_cls.comboBox_activation_torch.currentText() == 'Sigmoid':
-            activation_function = 'sigmoid'
-        elif ui_cls.comboBox_activation_torch.currentText() == 'Tanh':
-            activation_function = 'tanh'
-
-        if ui_cls.comboBox_optimizer_torch.currentText() == 'Adam':
-            optimizer = torch.optim.Adam
-        elif ui_cls.comboBox_optimizer_torch.currentText() == 'SGD':
-            optimizer = torch.optim.SGD
-
-        if ui_cls.comboBox_loss_torch.currentText() == 'CrossEntropy':
-            loss_function = nn.CrossEntropyLoss
-            output_dim = 2
-        elif ui_cls.comboBox_loss_torch.currentText() == 'BCEWithLogitsLoss':
-            loss_function = nn.BCEWithLogitsLoss
-            output_dim = 1
-        elif ui_cls.comboBox_loss_torch.currentText() == 'BCELoss':
-            loss_function = nn.BCELoss
-            output_dim = 1
-
-        patience = 0
-        early_stopping_flag = False
-        if ui_cls.checkBox_estop_torch.isChecked():
-            early_stopping_flag = True
-            patience = ui_cls.spinBox_stop_patience.value()
-
-        early_stopping = EarlyStopping(
-            monitor='valid_loss',
-            patience=patience,
-            threshold=1e-4,
-            threshold_mode='rel',
-            lower_is_better=True,
-        )
-        if ui_cls.checkBox_pca.isChecked():
-            pca = PCA(n_components=ui_cls.spinBox_pca.value())
-            training_sample_train = pca.fit_transform(training_sample_train)
-
-        model = Model(training_sample_train.shape[1], output_dim, hidden_units, dropout_rate, activation_function)
-
-        if loss_function is nn.CrossEntropyLoss:
-            estimator = NeuralNetClassifier
-        else:
-            from skorch import NeuralNetBinaryClassifier
-            estimator = NeuralNetBinaryClassifier
-            if loss_function is nn.BCELoss:
-                model.model.append(nn.Sigmoid())
-
-        model_class = estimator(
-            model,
-            max_epochs=epochs,
-            lr=learning_rate,
-            optimizer=optimizer,
-            criterion=loss_function,
-            optimizer__weight_decay=weight_decay,
-            iterator_train__batch_size=32,
-            callbacks=[early_stopping] if early_stopping_flag else None,
-            train_split=ValidSplit(cv=5),
-            verbose=0
-        )
-
-        text_model = '*** TORCH NN *** \n' + 'learning_rate: ' + str(learning_rate) + '\nhidden units: ' + str(
-            hidden_units) + '\nweight decay: ' + str(weight_decay) + '\ndropout rate: ' + str(dropout_rate) + \
-                     '\nactivation_func: ' + activation_function + '\noptimizer: ' + \
-                     ui_cls.comboBox_optimizer_torch.currentText() + '\ncriterion: ' + \
-                     ui_cls.comboBox_loss_torch.currentText() + '\nepochs: ' + str(epochs)
-
-        return model_class, text_model
-
-
-    def choice_model_classifier(model, training_sample_train):
-        """ Выбор модели классификатора """
-        if model == 'MLPC':
-            model_class = MLPClassifier(
-                hidden_layer_sizes=tuple(map(int, ui_cls.lineEdit_layer_mlp.text().split())),
-                activation=ui_cls.comboBox_activation_mlp.currentText(),
-                solver=ui_cls.comboBox_solvar_mlp.currentText(),
-                alpha=ui_cls.doubleSpinBox_alpha_mlp.value(),
-                learning_rate_init=ui_cls.doubleSpinBox_lr_mlp.value(),
-                max_iter=ui_cls.spinBox_max_iter.value(),
-                early_stopping=ui_cls.checkBox_e_stop_mlp.isChecked(),
-                validation_fraction=ui_cls.doubleSpinBox_valid_mlp.value(),
-                random_state=0
-            )
-            text_model = (f'**MLP**: \nhidden_layer_sizes: '
-                          f'({",".join(map(str, tuple(map(int, ui_cls.lineEdit_layer_mlp.text().split()))))}), '
-                          f'\nactivation: {ui_cls.comboBox_activation_mlp.currentText()}, '
-                          f'\nsolver: {ui_cls.comboBox_solvar_mlp.currentText()}, '
-                          f'\nalpha: {round(ui_cls.doubleSpinBox_alpha_mlp.value(), 5)}, '
-                          f'\nlearning_rate: {round(ui_cls.doubleSpinBox_lr_mlp.value(), 5)}, '
-                          f'\n{"early stopping, " if ui_cls.checkBox_e_stop_mlp.isChecked() else ""}'
-                          f'\nvalidation_fraction: {round(ui_cls.doubleSpinBox_valid_mlp.value(), 2)}, ')
-
-        elif model == 'KNNC':
-            n_knn = ui_cls.spinBox_neighbors.value()
-            weights_knn = 'distance' if ui_cls.checkBox_knn_weights.isChecked() else 'uniform'
-            model_class = KNeighborsClassifier(n_neighbors=n_knn, weights=weights_knn, algorithm='auto')
-            text_model = f'**KNN**: \nn_neighbors: {n_knn}, \nweights: {weights_knn}, '
-        elif model == 'GBC':
-            est = ui_cls.spinBox_n_estimators.value()
-            l_rate = ui_cls.doubleSpinBox_learning_rate.value()
-            model_class = GradientBoostingClassifier(n_estimators=est, learning_rate=l_rate, random_state=0)
-            text_model = f'**GBC**: \nn estimators: {round(est, 2)}, \nlearning rate: {round(l_rate, 2)}, '
-        elif model == 'G-NB':
-            model_class = GaussianNB(var_smoothing=10 ** (-ui_cls.spinBox_gnb_var_smooth.value()))
-            text_model = f'**G-NB**: \nvar smoothing: 1E-{str(ui_cls.spinBox_gnb_var_smooth.value())}, '
-            # model_class = CategoricalNB()
-            # text_model = f'**C-CB**:, '
-        elif model == 'DTC':
-            spl = 'random' if ui_cls.checkBox_splitter_rnd.isChecked() else 'best'
-            model_class = DecisionTreeClassifier(splitter=spl, random_state=0)
-            text_model = f'**DTC**: \nsplitter: {spl}, '
-        elif model == 'RFC':
-            model_class = RandomForestClassifier(n_estimators=ui_cls.spinBox_rfc_n.value(), class_weight='balanced',
-                                                 bootstrap=True, oob_score=True, random_state=0, n_jobs=-1)
-            text_model = f'**RFC**: \nn estimators: {ui_cls.spinBox_rfc_n.value()}, '
-
-        elif model == 'ABC':
-            model_class = AdaBoostClassifier(n_estimators=ui_cls.spinBox_rfc_n.value(), random_state=0)
-            text_model = f'**ABC**: \nn estimators: {ui_cls.spinBox_rfc_n.value()}, '
-
-        elif model == 'ETC':
-            model_class = ExtraTreesClassifier(n_estimators=ui_cls.spinBox_rfc_n.value(), class_weight='balanced', bootstrap=True, oob_score=True, random_state=0, n_jobs=-1)
-            text_model = f'**ETC**: \nn estimators: {ui_cls.spinBox_rfc_n.value()}, '
-
-        elif model == 'GPC':
-            gpc_kernel_width = ui_cls.doubleSpinBox_gpc_wigth.value()
-            gpc_kernel_scale = ui_cls.doubleSpinBox_gpc_scale.value()
-            n_restart_optimization = ui_cls.spinBox_gpc_n_restart.value()
-            multi_class = ui_cls.comboBox_gpc_multi.currentText()
-            kernel = gpc_kernel_scale * RBF(gpc_kernel_width)
-            model_class = GaussianProcessClassifier(
-                kernel=kernel,
-                n_restarts_optimizer=n_restart_optimization,
-                random_state=0,
-                multi_class=multi_class,
-                n_jobs=-1
-            )
-            text_model = (f'**GPC**: \nwidth kernal: {round(gpc_kernel_width, 2)}, \nscale kernal: {round(gpc_kernel_scale, 2)}, '
-                          f'\nn restart: {n_restart_optimization}, \nmulti_class: {multi_class} ,')
-
-        elif model == 'QDA':
-            model_class = QuadraticDiscriminantAnalysis(reg_param=ui_cls.doubleSpinBox_qda_reg_param.value())
-            text_model = f'**QDA**: \nreg_param: {round(ui_cls.doubleSpinBox_qda_reg_param.value(), 2)}, '
-
-        elif model == 'SVC':
-            model_class = SVC(kernel=ui_cls.comboBox_svr_kernel.currentText(), probability=True,
-                              C=ui_cls.doubleSpinBox_svr_c.value(), random_state=0, class_weight='balanced')
-            text_model = (f'**SVC**: \nkernel: {ui_cls.comboBox_svr_kernel.currentText()}, '
-                          f'\nC: {round(ui_cls.doubleSpinBox_svr_c.value(), 2)}, ')
-        # elif model == 'XGB':
-        #     model_class = XGBClassifier(objective='binary:logistic', min_child_weight=1, n_estimators=ui_cls.spinBox_xgb_estim.value(),
-        #                                 learning_rate=0.01, max_depth=10, random_state=0)
-        #     print('XGB CHOSEN')
-        #     text_model = f'**XGB**: \nn estimators: {ui_cls.spinBox_xgb_estim.value()}, '
-
-        elif model == 'LGBM':
-            model_class, text_model = build_lgbm_classifier(ui_cls)
-
-        elif model == 'TORCH':
-            model_class, text_model = build_torch_model(training_sample_train)
-
-        else:
-            model_class = QuadraticDiscriminantAnalysis()
-            text_model = ''
-
-        return model_class, text_model
-
-    def build_stacking_voting_model(training_sample):
-        """ Построить модель стекинга """
-
-        estimators, list_model = [], []
-
-        if ui_cls.checkBox_stv_mlpc.isChecked():
-            mlpc = MLPClassifier(
-                hidden_layer_sizes=tuple(map(int, ui_cls.lineEdit_layer_mlp.text().split())),
-                activation=ui_cls.comboBox_activation_mlp.currentText(),
-                solver=ui_cls.comboBox_solvar_mlp.currentText(),
-                alpha=ui_cls.doubleSpinBox_alpha_mlp.value(),
-                max_iter=ui_cls.spinBox_max_iter.value(),
-                early_stopping=ui_cls.checkBox_e_stop_mlp.isChecked(),
-                validation_fraction=ui_cls.doubleSpinBox_valid_mlp.value(),
-                random_state=0
-            )
-            estimators.append(('mlpc', mlpc))
-            list_model.append('mlpc')
-
-        if ui_cls.checkBox_stv_knnc.isChecked():
-            n_knn = ui_cls.spinBox_neighbors.value()
-            weights_knn = 'distance' if ui_cls.checkBox_knn_weights.isChecked() else 'uniform'
-            knnc = KNeighborsClassifier(n_neighbors=n_knn, weights=weights_knn, algorithm='auto')
-            estimators.append(('knnc', knnc))
-            list_model.append('knnc')
-
-        if ui_cls.checkBox_stv_gbc.isChecked():
-            est = ui_cls.spinBox_n_estimators.value()
-            l_rate = ui_cls.doubleSpinBox_learning_rate.value()
-            gbc = GradientBoostingClassifier(n_estimators=est, learning_rate=l_rate, random_state=0)
-            estimators.append(('gbc', gbc))
-            list_model.append('gbc')
-
-        if ui_cls.checkBox_stv_gnb.isChecked():
-            gnb = GaussianNB(var_smoothing=10 ** (-ui_cls.spinBox_gnb_var_smooth.value()))
-            estimators.append(('gnb', gnb))
-            list_model.append('gnb')
-
-        if ui_cls.checkBox_stv_dtc.isChecked():
-            spl = 'random' if ui_cls.checkBox_splitter_rnd.isChecked() else 'best'
-            dtc = DecisionTreeClassifier(splitter=spl, random_state=0)
-            estimators.append(('dtc', dtc))
-            list_model.append('dtc')
-
-        if ui_cls.checkBox_stv_rfc.isChecked():
-            rfc = RandomForestClassifier(n_estimators=ui_cls.spinBox_rfc_n.value(), class_weight='balanced',
-                                         bootstrap=True, oob_score=True, random_state=0, n_jobs=-1)
-            estimators.append(('rfc', rfc))
-            list_model.append('rfc')
-        if ui_cls.checkBox_stv_abc.isChecked():
-            abc = AdaBoostClassifier(n_estimators=ui_cls.spinBox_rfc_n.value(), random_state=0)
-            estimators.append(('abc', abc))
-            list_model.append('abc')
-        if ui_cls.checkBox_stv_etc.isChecked():
-            etc = ExtraTreesClassifier(n_estimators=ui_cls.spinBox_rfc_n.value(), class_weight='balanced', bootstrap=True, oob_score=True, random_state=0, n_jobs=-1)
-            estimators.append(('etc', etc))
-            list_model.append('etc')
-
-        if ui_cls.checkBox_stv_gpc.isChecked():
-            gpc_kernel_width = ui_cls.doubleSpinBox_gpc_wigth.value()
-            gpc_kernel_scale = ui_cls.doubleSpinBox_gpc_scale.value()
-            n_restart_optimization = ui_cls.spinBox_gpc_n_restart.value()
-            multi_class = ui_cls.comboBox_gpc_multi.currentText()
-            kernel = gpc_kernel_scale * RBF(gpc_kernel_width)
-            gpc = GaussianProcessClassifier(
-                kernel=kernel,
-                n_restarts_optimizer=n_restart_optimization,
-                random_state=0,
-                multi_class=multi_class,
-                n_jobs=-1
-            )
-            estimators.append(('gpc', gpc))
-            list_model.append('gpc')
-
-        if ui_cls.checkBox_stv_qda.isChecked():
-            qda = QuadraticDiscriminantAnalysis(reg_param=ui_cls.doubleSpinBox_qda_reg_param.value())
-            estimators.append(('qda', qda))
-            list_model.append('qda')
-        if ui_cls.checkBox_stv_svc.isChecked():
-            svc = SVC(kernel=ui_cls.comboBox_svr_kernel.currentText(),
-                      probability=True, C=ui_cls.doubleSpinBox_svr_c.value(), random_state=0, class_weight='balanced')
-            estimators.append(('svc', svc))
-            list_model.append('svc')
-
-        final_model, final_text_model = choice_model_classifier(ui_cls.buttonGroup.checkedButton().text(), training_sample)
-
-        list_model_text = ', '.join(list_model)
-        if ui_cls.buttonGroup_stack_vote.checkedButton().text() == 'Voting':
-            # hard_voting = 'hard' if ui_cls.checkBox_voting_hard.isChecked() else 'soft'
-            model_class = VotingClassifier(estimators=estimators, voting='soft', n_jobs=-1)
-            text_model = f'**Voting**: -soft-\n({list_model_text})\n'
-            model_name = 'VOT'
-        else:
-            model_class = StackingClassifier(estimators=estimators, final_estimator=final_model, n_jobs=-1)
-            text_model = f'**Stacking**:\nFinal estimator: {final_text_model}\n({list_model_text})\n'
-            model_name = 'STACK'
-        return model_class, text_model, model_name
+    pipeline_builder = ClassifierPipeline(
+        ui_cls, component_indices=component_indices if type_case == 'geochem' else None, notify=set_info,
+    )
 
 
     def draw_yellow_brick():
@@ -496,54 +192,23 @@ def train_classifier(data_train: pd.DataFrame, list_param: list, list_param_save
         visualizer.show()
 
 
-    def calc_cov():
-        """Кросс-объектная валидация по скважинам."""
-        list_param = training_mask.resolve()
-        if list_param is None:
+    def calc_cov(*, immediate=True):
+        selected = training_mask.resolve()
+        if selected is None:
             return
         if 'prof_well_index' not in data_train:
             QtWidgets.QMessageBox.information(
                 Classifier, 'Проверка по объектам', 'Для проверки нужна разметка с привязкой к объектам.',
             )
             return
-
-        feature_names = input_features(list_param)
-        features = data_train[feature_names].to_numpy(dtype=float)
-        labels = tuple(list_marker)
-        samples, titles, well_locations = get_cross_object_samples(data_train['prof_well_index'], MarkupMLP, analysis_id)
-        stack_vote = ui_cls.checkBox_stack_vote.isChecked()
-        model_name = (
-            ui_cls.buttonGroup_stack_vote.checkedButton().text() if stack_vote
-            else ui_cls.buttonGroup.checkedButton().text()
-        )
-
-        def predict_fold(X, y, train, test):
-            y_train, model, _, pipe, _, x_train = build_pipeline(y[train], X[train], interactive=False)
-            torch_model = not stack_vote and model_name == 'TORCH'
-            if torch_model:
-                codes = set_marks()
-                dtype = np.int64 if ui_cls.comboBox_loss_torch.currentText() == 'CrossEntropy' else np.float32
-                y_train = np.asarray([codes[label] for label in y_train], dtype=dtype)
-            pipe.fit(x_train, y_train, **spatial_fit_params(model, train, len(x_train)))
-            predicted = pipe.predict(X[test])
-            return np.asarray(labels)[predicted.astype(int)] if torch_model else predicted
-
-        def progress(number, total, _title):
-            ui.progressBar.setMaximum(total)
-            ui.progressBar.setValue(number)
-            ui.progressBar.repaint()
-
-        minimum = ui_cls.spinBox_cov_percent.value() / 100 if ui_cls.checkBox_cov_percent.isChecked() else 0
-        result = evaluate_cross_object(
-            features, data_train[mark].to_numpy(), samples, titles, predict_fold,
-            labels=labels, minimum_well_share=minimum, progress=progress,
-            on_object_complete=cross_object_info_progress(set_info, ui.info, classification=True),
-        )
-        show_work_window(CrossObjectReport(
-            result, model_name, classification=True, well_locations=well_locations, parent=Classifier,
-            uses_saved_predictions=any(name.startswith('model_') for name in feature_names),
-        ))
-
+        try:
+            research = prepare_cov_research(
+                data_train, input_features(selected), mark, MarkupMLP, analysis_id,
+                analysis_title, ui_cls, labels=list_marker,
+            )
+            cov_controller(MainWindow, set_info, ui.info).submit(research, immediate=immediate)
+        except (ValueError, ImportError, OSError) as error:
+            QtWidgets.QMessageBox.warning(Classifier, 'Проверка по объектам', str(error))
 
     def calc_model_class_by_cvw():
         """ Кросс-валидация по скважинам """
@@ -839,110 +504,13 @@ def train_classifier(data_train: pd.DataFrame, list_param: list, list_param_save
 
 
     def build_pipeline(markup_train, training_sample_train, *, interactive=True):
-        selected_model = ui_cls.buttonGroup.checkedButton().text()
-        spatial_enabled = selected_model == 'LGBM' and ui_cls.doubleSpinBox_lgbm_spatial_loss.value() > 0
-        if spatial_enabled and any((ui_cls.checkBox_stack_vote.isChecked(), ui_cls.checkBox_baggig.isChecked(),
-                                    ui_cls.checkBox_calibr.isChecked())):
-            message = 'Spatial loss доступен для отдельной модели LGBM без калибровки.'
+        try:
+            return pipeline_builder.build(markup_train, training_sample_train)
+        except ModelOptionsError as error:
             if not interactive:
-                raise ValueError(message)
-            QtWidgets.QMessageBox.warning(Classifier, 'Spatial loss', message)
+                raise
+            QtWidgets.QMessageBox.warning(Classifier, 'Spatial loss', str(error))
             return None
-        pipe_steps = []
-        text_scaler = ''
-
-        # Нормализация данных
-
-        if ui_cls.checkBox_log.isChecked():
-            log_transformer = FunctionTransformer(np.log10, validate=True)
-            pipe_steps.append(('log10', log_transformer))
-            text_scaler += '\nLog10'
-        if ui_cls.checkBox_power_trans.isChecked():
-            power_t = PowerTransformer(method='yeo-johnson', standardize=True)
-            pipe_steps.append(('power_t', power_t))
-            text_scaler += '\nYeo–Johnson до StandardScaler (standardize=True)'
-        if ui_cls.checkBox_norm_l1_all.isChecked() and type_case == 'geochem':
-            selected = training_mask.resolve()
-            required = input_features(selected)
-            pipe_steps.append(('norm_l1_all', Normalizer(norm='l1')))
-            indices = tuple(required.index(name) for name in selected)
-            pipe_steps.append(('select_components', ComponentSelector(indices)))
-            text_scaler += '\nNormalizer(l1) по всем компонентам; выбраны: ' + ', '.join(selected)
-        elif ui_cls.checkBox_norm_l1.isChecked():
-            norm_l1 = Normalizer(norm='l1')
-            pipe_steps.append(('norm_l1', norm_l1))
-            text_scaler += '\nNormalizer(l1) по выбранным компонентам'
-        if ui_cls.checkBox_stdscaler.isChecked():
-            std_scaler = StandardScaler()
-            pipe_steps.append(('std_scaler', std_scaler))
-            text_scaler += '\nStandardScaler'
-        if ui_cls.checkBox_power_trans_after.isChecked():
-            power_after = PowerTransformer(method='yeo-johnson', standardize=True)
-            pipe_steps.append(('power_t_after', power_after))
-            text_scaler += '\nYeo–Johnson после StandardScaler (standardize=True)'
-        if ui_cls.checkBox_robscaler.isChecked():
-            robust_scaler = RobustScaler()
-            pipe_steps.append(('robust_scaler', robust_scaler))
-            text_scaler += '\nRobustScaler'
-        if ui_cls.checkBox_mnmxscaler.isChecked():
-            minmax_scaler = MinMaxScaler()
-            pipe_steps.append(('minmax_scaler', minmax_scaler))
-            text_scaler += '\nMinMaxScaler'
-        if ui_cls.checkBox_mxabsscaler.isChecked():
-            maxabs_scaler = MaxAbsScaler()
-            pipe_steps.append(('maxabs_scaler', maxabs_scaler))
-            text_scaler += '\nMaxAbsScaler'
-        text_over_sample = ''
-        if ui_cls.checkBox_smote.isChecked():
-            smote = SMOTE(random_state=0)
-            training_sample_train, markup_train = smote.fit_resample(training_sample_train, markup_train)
-            text_over_sample = '\nSMOTE'
-        if ui_cls.checkBox_adasyn.isChecked():
-            try:
-                adasyn = ADASYN(random_state=0)
-                training_sample_train, markup_train = adasyn.fit_resample(training_sample_train, markup_train)
-            except ValueError:
-                set_info('Невозможно применить ADASYN c n_neighbors=5, значение уменьшено до n_neighbors=3', 'red')
-                adasyn = ADASYN(random_state=0, n_neighbors=3)
-                training_sample_train, markup_train = adasyn.fit_resample(training_sample_train, markup_train)
-            text_over_sample = '\nADASYN'
-        if ui_cls.checkBox_pca.isChecked():
-            n_comp = 'mle' if ui_cls.checkBox_pca_mle.isChecked() else ui_cls.spinBox_pca.value()
-            pca = PCA(n_components=n_comp, random_state=0, svd_solver='auto')
-            pipe_steps.append(('pca', pca))
-        text_pca = f'\nPCA: n_components={n_comp}' if ui_cls.checkBox_pca.isChecked() else ''
-        model_sample = training_sample_train
-        if ui_cls.checkBox_norm_l1_all.isChecked() and type_case == 'geochem':
-            model_sample = np.asarray(training_sample_train)[:, indices]
-        if ui_cls.checkBox_stack_vote.isChecked():
-            model_class, text_model, model_name = build_stacking_voting_model(model_sample)
-        else:
-            model_name = selected_model
-            model_class, text_model = choice_model_classifier(model_name, model_sample)
-            if spatial_enabled:
-                model_class, text_spatial = configure_spatial_lgbm(model_class, ui_cls)
-                text_model += text_spatial
-        if ui_cls.checkBox_baggig.isChecked():
-            model_class = BaggingClassifier(estimator=model_class, n_estimators=ui_cls.spinBox_bagging.value(),
-                                            random_state=0, n_jobs=-1)
-        bagging_text = f'\nBagging: n_estimators={ui_cls.spinBox_bagging.value()}' if ui_cls.checkBox_baggig.isChecked() else ''
-        text_model += text_scaler
-        text_model += text_pca
-        text_model += text_over_sample
-        text_model += bagging_text
-        pipe_steps.append(('model', model_class))
-        pipe = Pipeline(pipe_steps)
-        if ui_cls.checkBox_calibr.isChecked():
-            kf = StratifiedKFold(n_splits=ui_cls.spinBox_n_cross_val.value(), shuffle=True, random_state=0)
-
-            pipe = CalibratedClassifierCV(
-                estimator=pipe,
-                cv=kf,
-                method=ui_cls.comboBox_calibr_method.currentText(),
-                n_jobs=-1
-            )
-            text_model += f'\ncalibration: method={ui_cls.comboBox_calibr_method.currentText()}'
-        return markup_train, model_class, model_name, pipe, text_model, training_sample_train
 
     def calc_lof():
         """ Расчет выбросов методом LOF """
@@ -1916,7 +1484,9 @@ def train_classifier(data_train: pd.DataFrame, list_param: list, list_param_save
     ui_cls.pushButton_cvw.clicked.connect(calc_model_class_by_cvw)
     ui_cls.pushButton_yellow_brick.clicked.connect(draw_yellow_brick)
     ui_cls.pushButton_feature_selection.clicked.connect(call_feature_selection)
-    ui_cls.pushButton_cov.clicked.connect(calc_cov)
+    ui_cls.pushButton_cov.clicked.connect(lambda: calc_cov())
+    if 'prof_well_index' in data_train:
+        add_cov_enqueue_button(ui_cls.gridLayout_34, lambda: calc_cov(immediate=False))
     ui_cls.pushButton_gen.clicked.connect(genetic_algorithm)
     from app_settings import bind_form
     bind_form(Classifier, "classifier_form")
