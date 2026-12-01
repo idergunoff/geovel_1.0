@@ -339,7 +339,7 @@ def get_cross_object_samples(sample_keys, markup_model, analysis_id):
     return samples, object_titles, pd.DataFrame(locations, columns=['object_id', 'well_id', 'x', 'y'])
 
 
-def prepare_cov_research(data, features, target, markup_model, analysis_id, title, form, *, labels=None):
+def prepare_cov_research(data, features, target, markup_model, analysis_id, title, form, *, labels=None, mask_id=None):
     from cov_research import Research as CovResearch
     from training_pipelines import capture_cov_settings
 
@@ -358,7 +358,7 @@ def prepare_cov_research(data, features, target, markup_model, analysis_id, titl
     return CovResearch(
         str(analysis_id), title, model, classification, controls, tuple(labels or ()), minimum, tuple(features),
         data[features].to_numpy(dtype=float, copy=True), data[target].to_numpy(copy=True),
-        samples, titles, locations, keys.to_numpy(copy=True), spatial, description=description,
+        samples, titles, locations, keys.to_numpy(copy=True), spatial, description=description, mask_id=mask_id,
     )
 
 

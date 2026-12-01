@@ -78,12 +78,12 @@ def test_switch_disable_and_reenable_mask(controls):
     c = controls
     assert c.selector.resolve() == ['X']
     c.mask_list.setCurrentRow(1)
-    assert c.selector.resolve() == ['Y']
+    assert c.selector.resolve_with_id() == (['Y'], '2')
     c.masks['2'] = ['model_cls_missing_id7']
     assert c.selector.resolve() is None
     assert 'model_cls_missing_id7' in c.messages[-1]
     c.checkbox.setChecked(False)
-    assert c.selector.resolve() == ['X', 'Y']
+    assert c.selector.resolve_with_id() == (['X', 'Y'], None)
     c.checkbox.setChecked(True)
     c.mask_list.setCurrentRow(0)
     assert c.selector.resolve() == ['X']

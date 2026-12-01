@@ -121,7 +121,7 @@ class CovController(QtCore.QObject):
         report = CrossObjectReport(
             result, settings['model'], classification=settings['classification'], well_locations=locations,
             uses_saved_predictions=any(name.startswith('model_') for name in settings['features']),
-            saved_at=_time_label(timestamp), parent=self.owner,
+            saved_at=_time_label(timestamp), research_settings=settings, parent=self.owner,
         )
         report.setWindowTitle(f'{report.windowTitle()} · {settings["title"]}')
         show_work_window(report)

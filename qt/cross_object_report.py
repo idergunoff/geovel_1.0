@@ -11,6 +11,7 @@ from qt.cross_object_charts import (
     format_score, plot_class_recalls, plot_object_quality, plot_regression_predictions, plot_well_map,
 )
 from qt.cross_object_export import CrossObjectExportDialog
+from qt.cov_report_settings import CovReportSettings
 from qt.work_windows import show_work_window
 
 
@@ -57,7 +58,7 @@ class _ChartToolbar(NavigationToolbar2QT):
 class CrossObjectReport(QtWidgets.QDialog):
     def __init__(
         self, result, model_name, *, classification, well_locations=None, uses_saved_predictions=False, parent=None,
-        saved_at=None,
+        saved_at=None, research_settings=None,
     ):
         super().__init__(parent)
         self.setWindowTitle(f'Проверка по объектам · {model_name}')
@@ -111,6 +112,8 @@ class CrossObjectReport(QtWidgets.QDialog):
             tabs.addTab(self._prediction_page(result, titles), 'Факт и прогноз')
 
         tabs.addTab(self._table(result, titles, classification), 'Таблица')
+        if research_settings is not None:
+            tabs.addTab(CovReportSettings(research_settings), 'Настройки исследования')
 
         excluded = []
         if result.rows_without_object:

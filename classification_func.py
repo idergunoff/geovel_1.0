@@ -193,7 +193,7 @@ def train_classifier(data_train: pd.DataFrame, list_param: list, list_param_save
 
 
     def calc_cov(*, immediate=True):
-        selected = training_mask.resolve()
+        selected, mask_id = training_mask.resolve_with_id()
         if selected is None:
             return
         if 'prof_well_index' not in data_train:
@@ -204,7 +204,7 @@ def train_classifier(data_train: pd.DataFrame, list_param: list, list_param_save
         try:
             research = prepare_cov_research(
                 data_train, input_features(selected), mark, MarkupMLP, analysis_id,
-                analysis_title, ui_cls, labels=list_marker,
+                analysis_title, ui_cls, labels=list_marker, mask_id=mask_id,
             )
             cov_controller(MainWindow, set_info, ui.info).submit(research, immediate=immediate)
         except (ValueError, ImportError, OSError) as error:

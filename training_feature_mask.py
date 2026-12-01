@@ -45,25 +45,30 @@ class TrainingFeatureMask:
 
     def resolve(self):
         """Return selected features, or warn and return None before any work."""
+        features, _ = self.resolve_with_id()
+        return features
+
+    def resolve_with_id(self):
+        """Return the validated features and the ID of the mask that selected them."""
         if not self.checkbox.isChecked():
-            return list(self.features)
+            return list(self.features), None
         item = self.mask_list.currentItem()
         if item is None:
             self.warn('Применение маски включено, но маска не выбрана. '
                       'Выберите маску из списка или отключите применение маски.')
-            return None
+            return None, None
         mask_id = item.text().rsplit(' id', 1)[-1]
         try:
             features = self.load_mask(mask_id)
         except (AttributeError, TypeError, ValueError):
             self.warn(f'Не удалось прочитать маску id{mask_id}. Возможно, она удалена или повреждена. '
                       'Заново откройте окно обучения и выберите другую маску.')
-            return None
+            return None, None
         try:
-            return validate_mask_features(features, self.features, self.columns, mask_id)
+            return validate_mask_features(features, self.features, self.columns, mask_id), mask_id
         except ValueError as error:
             self.warn(str(error))
-            return None
+            return None, None
 
     def annotate_item(self, item, mask):
         """Show incompatibility in the list while keeping masks available for inspection."""

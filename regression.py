@@ -1998,13 +1998,13 @@ def train_regression_model():
 
 
     def calc_cov(*, immediate=True):
-        selected = training_mask.resolve()
+        selected, mask_id = training_mask.resolve_with_id()
         if selected is None:
             return
         try:
             research = prepare_cov_research(
                 data_train, selected, 'target_value', MarkupReg, analysis_id,
-                analysis_title, ui_r,
+                analysis_title, ui_r, mask_id=mask_id,
             )
             cov_controller(MainWindow, set_info, ui.info).submit(research, immediate=immediate)
         except (ValueError, ImportError, OSError) as error:
