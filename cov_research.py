@@ -68,6 +68,7 @@ class Research:
     spatial: np.ndarray | None = None
     seed: int = 0
     description: str = ''
+    mask_id: str | None = None
 
     def inputs(self):
         arrays = dict(
@@ -87,7 +88,7 @@ class Research:
             minimum_well_share=self.minimum_well_share, features=self.features, seed=self.seed,
             titles={str(key): value for key, value in self.titles.items()},
             locations=self.locations.to_dict(orient='records'),
-            engine=engine_signature(), description=self.description,
+            engine=engine_signature(), description=self.description, mask_id=self.mask_id, row_count=len(self.values),
         )
 
 
@@ -169,7 +170,11 @@ class CovStore:
             'title', 'model', 'classification', 'features', 'description', 'minimum_well_share',
         )}
         input_key = _array_signature(arrays)
-        identity = {key: value for key, value in metadata.items() if key not in ('title', 'description')}
+        identity = {key: value for key, value in metadata.items()
+                    if key not in ('title', 'description', 'mask_id', 'row_count')}
+        # Keep legacy lookups for unmasked requests while recording the identity of each selected mask.
+        if research.mask_id is not None:
+            identity['mask_id'] = research.mask_id
         signature = sha256(_json((input_key, identity)).encode()).hexdigest()
         with self.connect() as db:
             existing = db.execute('SELECT 1 FROM cov_inputs WHERE signature=?', (input_key,)).fetchone()

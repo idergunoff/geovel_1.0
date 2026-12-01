@@ -7,6 +7,7 @@ import time
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from cov_research import CovStore, Research
 from cov_worker import run_job
@@ -172,3 +173,74 @@ def test_removed_jobs_stay_out_of_queue_and_keep_saved_reports(tmp_path):
     np.testing.assert_array_equal(reopened.read_checkpoint(partial, 1), original.target[:4])
     reopened.finish(partial, token, report)
     assert not reopened.remove_from_queue(partial)
+
+
+def test_history_opens_saved_model_settings_and_feature_mask(tmp_path, monkeypatch):
+    os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+    qt = pytest.importorskip('PyQt5.QtWidgets')
+    from qt.cross_object_report import CrossObjectReport
+    from qt.cov_research_window import CovController
+
+    app = qt.QApplication.instance() or qt.QApplication([])
+    owner = qt.QMainWindow()
+    controller = CovController(owner, tmp_path / 'local.sqlite', lambda *_: None, qt.QTextEdit(owner))
+    store = controller.store
+    try:
+        task = research()
+        task.minimum_well_share = 0.10
+        old_metadata = task.metadata()
+        del old_metadata['mask_id'], old_metadata['row_count']
+        with monkeypatch.context() as legacy:
+            legacy.setattr(task, 'metadata', lambda: old_metadata)
+            older = store.add(task, ready=True)
+        assert store.add(task) == older
+
+        task.minimum_well_share = 0.15
+        unmasked = store.add(task, ready=True)
+        task.minimum_well_share = 0.10
+        task.mask_id = '7'
+        masked = store.add(task, ready=True)
+        assert masked not in {older, unmasked}
+        assert store.add(task) == masked
+        task.mask_id = '8'
+        assert store.add(task) not in {older, masked}
+        task.controls['checkBox_fit_intercept'] = False
+        task.features = ('Отредактированный признак',)
+        for expected in [older, unmasked, masked]:
+            job_id, token = store.claim()
+            assert job_id == expected
+            assert run_job(store, job_id, token, lambda *_args, **_kwargs: None) == 0
+
+        controller.poll()
+        controller.show_window()
+        for job_id, mask_hint, minimum in [
+            (older, 'Сведения о маске не сохранены', '10.00%'),
+            (unmasked, 'Не использовалась', '15.00%'),
+            (masked, 'Использовалась · ID 7', '10.00%'),
+        ]:
+            controller.window.select_history(job_id)
+            history = controller.window.history_table
+            history.cellDoubleClicked.emit(history.currentRow(), 0)
+            report = owner.findChildren(CrossObjectReport)[-1]
+            tabs = report.findChild(qt.QTabWidget)
+            page = tabs.widget(tabs.count() - 1)
+            assert tabs.tabText(tabs.count() - 1) == 'Настройки исследования'
+            assert mask_hint in [label.text() for label in page.findChildren(qt.QLabel)]
+            assert 'Линейная регрессия (LR)' in [label.text() for label in page.findChildren(qt.QLabel)]
+            assert page.findChild(qt.QPlainTextEdit, 'covReportFeatures').toPlainText() == 'X'
+            assert page.findChild(qt.QTabWidget).tabText(1) == 'Признаки (1)'
+            tree = page.findChild(qt.QTreeWidget, 'covReportParameters')
+            values = {}
+            for index in range(tree.topLevelItemCount()):
+                group = tree.topLevelItem(index)
+                values.update((group.child(row).text(0), group.child(row).text(1))
+                              for row in range(group.childCount()))
+            assert values['Свободный член'] == 'Да'
+            assert values['Минимальная доля скважин на объекте'] == minimum
+            if job_id != older:
+                assert values['Строк в исходной выборке'] == '12'
+            report.close()
+    finally:
+        controller.shutdown()
+        owner.close()
+        app.processEvents()
