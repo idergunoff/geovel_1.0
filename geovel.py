@@ -47,6 +47,7 @@ def show_cov_research():
 
 cov_action = MainWindow.menuBar().addAction('Исследования COV')
 cov_action.triggered.connect(show_cov_research)
+ui.pushButton_cov_research.clicked.connect(show_cov_research)
 
 m_width, m_height = get_width_height_monitor()
 MainWindow.resize(m_width - 100, m_height - 200)

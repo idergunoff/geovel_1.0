@@ -7104,6 +7104,19 @@ Therm</string>
                </widget>
               </item>
               <item>
+               <widget class="QPushButton" name="pushButton_cov_research">
+                <property name="styleSheet">
+                 <string notr="true">padding: 2px 6px;</string>
+                </property>
+                <property name="toolTip">
+                 <string>Открыть очередь и историю кросс-объектной валидации.</string>
+                </property>
+                <property name="text">
+                 <string>COV</string>
+                </property>
+               </widget>
+              </item>
+              <item>
                <widget class="QLabel" name="label_32">
                 <property name="toolTip">
                  <string>Начальное значение генератора случайных чисел для воспроизводимых расчётов.</string>
