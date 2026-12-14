@@ -127,13 +127,14 @@ def add_wells():
             filter='*.xls *.xlsx *.txt'
         )[0]
         set_info(file_name, 'blue')
+        # Keep text identifiers such as 00124 intact until the name column is selected.
         if file_name.lower().endswith('.txt'):
             try:
-                pd_wells = pd.read_table(file_name, header=0, sep=';')
+                pd_wells = pd.read_table(file_name, header=0, dtype=str, sep=';')
             except UnicodeDecodeError:
-                pd_wells = pd.read_table(file_name, header=0, encoding='cp1251', sep=';')
+                pd_wells = pd.read_table(file_name, header=0, dtype=str, encoding='cp1251', sep=';')
         else:
-            pd_wells = pd.read_excel(file_name, header=0)
+            pd_wells = pd.read_excel(file_name, header=0, dtype=object)
     except FileNotFoundError:
         return
 

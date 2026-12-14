@@ -54,7 +54,13 @@ def normalize_well_name(value):
     numeric_identifier = re.fullmatch(r"([+-]?\d+)[.,]0+", text)
     if numeric_identifier:
         text = numeric_identifier.group(1)
-    return normalize_text(text)
+    # Preserve symbols: "124*" and "124" require an individual decision.
+    return " ".join(text.casefold().replace("ё", "е").split())
+
+
+def number_parts(normalized_name):
+    """Keep leading zeros and component boundaries: 12-3, 1-23 and 123 differ."""
+    return tuple(re.findall(r"\d+", normalized_name))
 
 
 def text_similarity(left, right):
@@ -128,32 +134,27 @@ class WellLookupIndex:
         if not math.isfinite(max_distance) or max_distance <= 0:
             raise ValueError("Радиус поиска должен быть положительным числом")
         self.max_distance = max_distance
-        self.cell_size = min(max_distance, AUTO_MATCH_DISTANCE)
-        self._by_cell = defaultdict(list)
-        self._by_name = defaultdict(list)
+        self._by_number = defaultdict(list)
         for well in wells:
             self.add(well)
 
-    def _cell(self, x, y):
-        return math.floor(x / self.cell_size), math.floor(y / self.cell_size)
-
     def add(self, well):
-        if all(v is not None and math.isfinite(v) for v in (well.x_coord, well.y_coord)):
-            self._by_cell[self._cell(well.x_coord, well.y_coord)].append(well)
-            self._by_name[normalize_well_name(well.name)].append(well)
+        if not all(v is not None and math.isfinite(v) for v in (well.x_coord, well.y_coord)):
+            return
+        name = normalize_well_name(well.name)
+        parts = number_parts(name)
+        if parts:
+            self._by_number[parts].append((name, well))
 
     def candidates(self, name, x, y):
-        """Limit the search to a circle even for wells with identical names."""
-        # Only exact names need to be searched outside the small review area.
-        result = {well.id: well for well in self._by_name.get(normalize_well_name(name), ())
-                  if math.hypot(well.x_coord - x, well.y_coord - y) <= self.max_distance}
-        cell_x, cell_y = self._cell(x, y)
-        for offset_x in (-1, 0, 1):
-            for offset_y in (-1, 0, 1):
-                for well in self._by_cell.get((cell_x + offset_x, cell_y + offset_y), ()):
-                    if math.hypot(well.x_coord - x, well.y_coord - y) <= self.cell_size:
-                        result[well.id] = well
-        return result.values()
+        """Check only wells with the same nonempty sequence of numeric components."""
+        imported_name = normalize_well_name(name)
+        result = []
+        for db_name, well in self._by_number.get(number_parts(imported_name), ()):
+            distance = math.hypot(well.x_coord - x, well.y_coord - y)
+            if distance <= self.max_distance and (distance <= AUTO_MATCH_DISTANCE or db_name == imported_name):
+                result.append(well)
+        return result
 
 
 def rank_well_candidates(wells, name, x, y, area="", areas_by_well=None, *, max_distance=DEFAULT_SEARCH_RADIUS):
@@ -167,6 +168,9 @@ def rank_well_candidates(wells, name, x, y, area="", areas_by_well=None, *, max_
         areas_by_well = groups
     ranked = []
     imported_name = normalize_well_name(name)
+    parts = number_parts(imported_name)
+    if not parts:
+        return []
     for well in wells:
         if well.x_coord is None or well.y_coord is None:
             continue
@@ -174,9 +178,13 @@ def rank_well_candidates(wells, name, x, y, area="", areas_by_well=None, *, max_
         if not math.isfinite(distance) or distance > max_distance:
             continue
         db_name = normalize_well_name(well.name)
-        if distance > AUTO_MATCH_DISTANCE and (not imported_name or db_name != imported_name):
+        if number_parts(db_name) != parts:
             continue
-        name_similarity = text_similarity(db_name, imported_name)
+        if distance > AUTO_MATCH_DISTANCE and db_name != imported_name:
+            continue
+        # Similarity orders eligible variants. It cannot admit mismatched digits
+        # or hide a valid variant with a long letter prefix.
+        name_similarity = SequenceMatcher(None, db_name, imported_name).ratio()
         area_similarity, category, matched_area = (
             areas_by_well.best_match(well.id, area) if areas_by_well else (0.0, "", "")
         )
@@ -186,8 +194,7 @@ def rank_well_candidates(wells, name, x, y, area="", areas_by_well=None, *, max_
         if area:
             available.append((area_similarity, 0.15))
         score = sum(value * weight for value, weight in available) / sum(weight for _, weight in available)
-        if score >= 0.45:
-            ranked.append(WellCandidate(well, distance, name_similarity, area_similarity, matched_area, score, category))
+        ranked.append(WellCandidate(well, distance, name_similarity, area_similarity, matched_area, score, category))
     return sorted(ranked, key=lambda item: (-item.score, item.distance))
 
 
@@ -204,11 +211,5 @@ def is_confident_match(candidate, area=""):
 
 
 def requires_confirmation(candidate, area=""):
-    """Ask about every plausible candidate that is unsafe to merge automatically.
-
-    Candidate ranking has already discarded unrelated records.  Previously a
-    nearby record with a spelling or area discrepancy fell between the two
-    decisions: it was neither merged nor shown for confirmation and therefore
-    got inserted as a duplicate.
-    """
+    """Only exact identifiers can be updated without an individual review."""
     return not is_confident_match(candidate, area)
