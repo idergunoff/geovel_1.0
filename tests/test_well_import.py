@@ -38,7 +38,7 @@ def test_parse_number_accepts_decimal_comma_and_rejects_non_finite():
 def test_candidate_ranking_combines_name_area_and_coordinate_tolerance():
     wells = [Well(1, "Скв. 124", 1000, 2000), Well(2, "Другая 9", 5000, 6000)]
     ranked = rank_well_candidates(
-        wells, "скв 124", 1003, 2004, "Северная площадь", {1: ["пл. Северная"]}
+        wells, "скв. 124", 1003, 2004, "Северная площадь", {1: ["пл. Северная"]}
     )
     assert [item.well.id for item in ranked] == [1]
     assert ranked[0].distance == 5
@@ -48,7 +48,7 @@ def test_candidate_ranking_combines_name_area_and_coordinate_tolerance():
 
 
 def test_exact_nearby_well_is_confident_and_text_is_normalized():
-    candidate = rank_well_candidates([Well(1, "Ёлка-12", 10, 20)], "елка 12", 10.2, 20.2)[0]
+    candidate = rank_well_candidates([Well(1, "Ёлка-12", 10, 20)], "елка-12", 10.2, 20.2)[0]
     assert text_similarity("Ёлка-12", "елка 12") == 1
     assert is_confident_match(candidate)
 
@@ -83,7 +83,7 @@ def test_nearby_plausible_candidate_with_different_name_requires_confirmation():
 
 
 def test_lookup_index_excludes_far_exact_number():
-    nearby = Well(1, "Соседняя", 10, 10)
+    nearby = Well(1, "124-Б", 10, 10)
     far_same_number = Well(2, "124", 5000, 5000)
     unrelated = Well(3, "Другая", 5000, 5000)
     index = WellLookupIndex([nearby, far_same_number, unrelated])
@@ -112,13 +112,38 @@ def test_radius_is_circular_and_new_rows_are_indexed():
     assert [w.id for w in index.candidates('124', 0, 0)] == [1]
 
 
-def test_similar_numbers_require_individual_review_only_nearby():
-    wells = [Well(1, '1234567891', 10, 0), Well(2, '1234567891', 51, 0), Well(3, '1234567890', 800, 0)]
+@pytest.mark.parametrize("source, stored", [
+    ("1234567890", "1234567891"), ("124", "125"), ("124", "1240"), ("124", "0124"),
+    ("12-3", "123"), ("12-3", "1-23"), ("12/3", "12/4"), ("124А", "124А-1"),
+    ("Северная", "Северная"), ("Северная", "Северная-1"), ("124", "Без номера"),
+])
+def test_different_or_missing_digit_groups_never_match_even_at_same_location(source, stored):
+    well = Well(1, stored, 5, 5)
+    assert not list(WellLookupIndex([well]).candidates(source, 5, 5))
+    assert not rank_well_candidates([well], source, 5, 5, "Северная", {1: ["Северная"]})
+
+
+@pytest.mark.parametrize("source, stored", [
+    ("124", "124-А"), ("124*", "124"), ("124", "№124"), ("124,0", "124Б"),
+    ("Скв. 124", "скв 124"), ("Ёлка-12", "елка 12"), ("1", "Разведочная-1"),
+    ("12/3", "12-3Б"), ("А124", "124Б"),
+])
+def test_letter_and_symbol_variants_need_confirmation_within_50m_only(source, stored):
+    well = Well(1, stored, 0, 0)
+    index = WellLookupIndex([well])
+    assert list(index.candidates(source, 50, 0)) == [well]
+    candidate, = rank_well_candidates([well], source, 50, 0)
+    assert requires_confirmation(candidate)
+    assert not list(index.candidates(source, 50.01, 0))
+    assert not rank_well_candidates([well], source, 50.01, 0)
+
+
+def test_wrong_digit_does_not_hide_an_eligible_variant():
+    wells = [Well(1, "1234567891", 0, 0), Well(2, "Скв. 1234567890-А", 40, 0)]
     index = WellLookupIndex(wells)
-    assert [w.id for w in index.candidates('1234567890', 0, 0)] == [1]
-    ranked = rank_well_candidates(wells, '1234567890', 0, 0)
-    assert [c.well.id for c in ranked] == [1]
-    assert requires_confirmation(ranked[0])
+    assert list(index.candidates("1234567890", 0, 0)) == [wells[1]]
+    ranked = rank_well_candidates(wells, "1234567890", 0, 0)
+    assert [candidate.well.id for candidate in ranked] == [2]
 
 
 @pytest.mark.parametrize('column', [

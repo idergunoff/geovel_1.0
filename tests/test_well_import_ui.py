@@ -47,8 +47,16 @@ def importer(monkeypatch, tmp_path):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
 
-    def open_form(rows):
-        source.write_text("Номер;X;Y;Alt;Залежь;Куст\n" + rows, encoding="utf-8")
+    def open_form(rows, file_format="utf-8"):
+        nonlocal source
+        header = "Номер;X;Y;Alt;Залежь;Куст"
+        if file_format == "xlsx":
+            pytest.importorskip("openpyxl")
+            source = source.with_suffix(".xlsx")
+            data = [row.split(";") for row in rows.splitlines()]
+            pd.DataFrame(data, columns=header.split(";")).to_excel(source, index=False)
+        else:
+            source.write_text(header + "\n" + rows, encoding=file_format)
         module.add_wells()
         form = window.findChild(QtWidgets.QDialog, "WellLoader")
         for field, column in zip(("name", "x", "y", "alt"), ("Номер", "X", "Y", "Alt")):
@@ -127,3 +135,21 @@ def test_manual_group_and_custom_radius(importer, column):
     assert bool(prompts[0][1]) == (column == "Куст")
     assert db.query(Well).count() == 3
     assert db.query(WellOptionally).count() == 0
+
+
+@pytest.mark.parametrize("file_format", ["utf-8", "cp1251", "xlsx"])
+def test_numeric_mismatch_creates_new_wells_and_symbols_bypass_bulk_update(importer, file_format):
+    db, open_form = importer
+    for i, name in enumerate(("124", "125", "126*", "127")):
+        db.add(Well(name=name, x_coord=i * 1000, y_coord=0, alt=1))
+    db.commit()
+    form = open_form(
+        "124;100;0;10;Северная;А\n0125;1000;0;11;Северная;А\n"
+        "126;2000;0;12;Северная;А\n128;3000;0;13;Северная;А\n", file_format,
+    )
+    prompts = review(form, [(QMessageBox.Yes, True), (QMessageBox.Cancel, False)])
+    assert len(prompts) == 2
+    assert "126*" in prompts[1][0] and prompts[1][1] is None
+    assert [(w.name, w.alt) for w in db.query(Well).order_by(Well.id)] == [
+        ("124", 10), ("125", 1), ("126*", 1), ("127", 1), ("0125", 11), ("128", 13),
+    ]
