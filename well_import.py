@@ -7,6 +7,12 @@ import math
 import re
 from collections import defaultdict
 
+from core_description.areas import AREA_KIND_RE
+from core_description.identity import is_area_label
+
+DEFAULT_SEARCH_RADIUS = 500.0
+AUTO_MATCH_DISTANCE = 50.0
+
 
 def parse_number(value, *, field="значение"):
     """Return a finite float or raise a user-facing ValueError.
@@ -58,6 +64,52 @@ def text_similarity(left, right):
     return SequenceMatcher(None, left, right).ratio()
 
 
+def detect_group_column(columns):
+    return next((column for column in columns if is_area_label(column)), None)
+
+
+def group_key(value, column):
+    """Use a strict key for repeating decisions, never a fuzzy similarity."""
+    text = str(value).strip().casefold().replace("ё", "е")
+    if column and is_area_label(column):
+        text = AREA_KIND_RE.sub(" ", text)
+    return " ".join(text.split())
+
+
+class WellGroups:
+    """Prefer the selected category in the DB, falling back to other area labels."""
+
+    def __init__(self, column):
+        self.column = column
+        self._selected = defaultdict(list)
+        self._fallback = defaultdict(list)
+
+    def add(self, well_id, label, value):
+        if not self.column or not label or not value:
+            return
+        if label.strip().casefold() == self.column.strip().casefold():
+            self._selected[well_id].append((label, value))
+        elif is_area_label(self.column) and is_area_label(label):
+            self._fallback[well_id].append((label, value))
+
+    def best_match(self, well_id, area):
+        entries = self._selected.get(well_id) or self._fallback.get(well_id, ())
+        key = group_key(area, self.column)
+
+        def similarity(value):
+            other = group_key(value, self.column)
+            if not key or not other:
+                return 0.0
+            if key == other:
+                return 1.0
+            if not is_area_label(self.column) or re.findall(r"\d+", key) != re.findall(r"\d+", other):
+                return 0.0
+            return text_similarity(key, other)
+
+        return max(((similarity(value), label, value) for label, value in entries),
+                   default=(0.0, "", ""), key=lambda item: item[0])
+
+
 @dataclass(frozen=True)
 class WellCandidate:
     well: object
@@ -66,13 +118,17 @@ class WellCandidate:
     area_similarity: float
     matched_area: str
     score: float
+    matched_category: str = ""
 
 
 class WellLookupIndex:
     """Small in-memory index that avoids comparing every imported row to every well."""
 
-    def __init__(self, wells=(), *, cell_size=100.0):
-        self.cell_size = cell_size
+    def __init__(self, wells=(), *, max_distance=DEFAULT_SEARCH_RADIUS):
+        if not math.isfinite(max_distance) or max_distance <= 0:
+            raise ValueError("Радиус поиска должен быть положительным числом")
+        self.max_distance = max_distance
+        self.cell_size = min(max_distance, AUTO_MATCH_DISTANCE)
         self._by_cell = defaultdict(list)
         self._by_name = defaultdict(list)
         for well in wells:
@@ -82,59 +138,69 @@ class WellLookupIndex:
         return math.floor(x / self.cell_size), math.floor(y / self.cell_size)
 
     def add(self, well):
-        self._by_name[normalize_well_name(well.name)].append(well)
-        if well.x_coord is not None and well.y_coord is not None:
+        if all(v is not None and math.isfinite(v) for v in (well.x_coord, well.y_coord)):
             self._by_cell[self._cell(well.x_coord, well.y_coord)].append(well)
+            self._by_name[normalize_well_name(well.name)].append(well)
 
     def candidates(self, name, x, y):
-        """Return exact-name wells plus wells in neighbouring coordinate cells."""
-        result = {well.id: well for well in self._by_name.get(normalize_well_name(name), ())}
+        """Limit the search to a circle even for wells with identical names."""
+        # Only exact names need to be searched outside the small review area.
+        result = {well.id: well for well in self._by_name.get(normalize_well_name(name), ())
+                  if math.hypot(well.x_coord - x, well.y_coord - y) <= self.max_distance}
         cell_x, cell_y = self._cell(x, y)
         for offset_x in (-1, 0, 1):
             for offset_y in (-1, 0, 1):
                 for well in self._by_cell.get((cell_x + offset_x, cell_y + offset_y), ()):
-                    result[well.id] = well
+                    if math.hypot(well.x_coord - x, well.y_coord - y) <= self.cell_size:
+                        result[well.id] = well
         return result.values()
 
 
-def rank_well_candidates(wells, name, x, y, area="", areas_by_well=None, *, max_distance=100.0):
-    """Rank plausible duplicates using number/name, area and nearby coordinates."""
-    areas_by_well = areas_by_well or {}
+def rank_well_candidates(wells, name, x, y, area="", areas_by_well=None, *, max_distance=DEFAULT_SEARCH_RADIUS):
+    """A wider search radius must not make unrelated identifiers more plausible."""
+    if isinstance(areas_by_well, dict):
+        # Older callers supply only area values, without their column labels.
+        groups = WellGroups("Площадь")
+        for well_id, values in areas_by_well.items():
+            for value in values:
+                groups.add(well_id, "Площадь", value)
+        areas_by_well = groups
     ranked = []
+    imported_name = normalize_well_name(name)
     for well in wells:
         if well.x_coord is None or well.y_coord is None:
             continue
         distance = math.hypot(well.x_coord - x, well.y_coord - y)
-        name_similarity = text_similarity(normalize_well_name(well.name), normalize_well_name(name))
-        area_matches = [
-            (text_similarity(candidate_area, area), candidate_area)
-            for candidate_area in areas_by_well.get(well.id, ())
-        ]
-        area_similarity, matched_area = max(area_matches, default=(0.0, ""), key=lambda item: item[0])
-        # Do not show unrelated records. A number match may compensate for
-        # shifted coordinates; close coordinates may compensate for spelling.
-        if distance > max_distance and name_similarity < 0.9:
+        if not math.isfinite(distance) or distance > max_distance:
             continue
-        coordinate_score = max(0.0, 1.0 - distance / max_distance)
+        db_name = normalize_well_name(well.name)
+        if distance > AUTO_MATCH_DISTANCE and (not imported_name or db_name != imported_name):
+            continue
+        name_similarity = text_similarity(db_name, imported_name)
+        area_similarity, category, matched_area = (
+            areas_by_well.best_match(well.id, area) if areas_by_well else (0.0, "", "")
+        )
+        # Preserve the original 100 m scoring scale independently of the search radius.
+        coordinate_score = max(0.0, 1.0 - distance / 100.0)
         available = [(name_similarity, 0.5), (coordinate_score, 0.35)]
-        if normalize_text(area):
+        if area:
             available.append((area_similarity, 0.15))
         score = sum(value * weight for value, weight in available) / sum(weight for _, weight in available)
         if score >= 0.45:
-            ranked.append(WellCandidate(well, distance, name_similarity, area_similarity, matched_area, score))
+            ranked.append(WellCandidate(well, distance, name_similarity, area_similarity, matched_area, score, category))
     return sorted(ranked, key=lambda item: (-item.score, item.distance))
 
 
 def other_fields_match(candidate, area=""):
     """Check the well number/name and, when supplied, the area."""
-    return candidate.name_similarity >= 0.9 and (
-        not normalize_text(area) or candidate.area_similarity >= 0.8
+    return candidate.name_similarity == 1.0 and (
+        not area or candidate.area_similarity >= 0.8
     )
 
 
 def is_confident_match(candidate, area=""):
     """Matching fields and coordinates within 50 m are safe to merge automatically."""
-    return candidate.distance <= 50.0 and other_fields_match(candidate, area)
+    return candidate.distance <= AUTO_MATCH_DISTANCE and other_fields_match(candidate, area)
 
 
 def requires_confirmation(candidate, area=""):

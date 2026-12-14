@@ -136,6 +136,16 @@ def extract_identity(texts: list[str], rows: list[list[str]]) -> tuple[dict, lis
     return result, warnings
 
 
+@lru_cache(maxsize=1024)
+def is_area_label(label: str) -> bool:
+    """Recognize well grouping columns shared by the spreadsheet and core importers."""
+    key = label_key(label)
+    return identity_kind(label) is None and (key in {"пл", "уч"} or any(
+        word in key for word in ("площад", "залеж", "месторожд", "подняти", "структур",
+                                 "участ", "объект", "area", "field", "deposit")
+    ))
+
+
 @dataclass(frozen=True)
 class WellMetadata:
     attributes: tuple[tuple[str, str], ...] = ()
@@ -145,9 +155,7 @@ class WellMetadata:
 
     def area_entries(self, wanted: str | None = None) -> tuple[tuple[str, str], ...]:
         return tuple((label, value) for label, value in self.attributes
-                     if identity_kind(label) is None and (any(word in label_key(label) for word in (
-                         "площад", "залеж", "месторожд", "подняти", "структур", "участ", "объект", "area", "field", "deposit"))
-                         or label_key(label) in {"пл", "уч"} or area_names_match(wanted, value)))
+                     if is_area_label(label) or (identity_kind(label) is None and area_names_match(wanted, value)))
 
 
 @dataclass(frozen=True)

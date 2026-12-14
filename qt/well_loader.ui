@@ -7,11 +7,11 @@
     <x>0</x>
     <y>0</y>
     <width>987</width>
-    <height>265</height>
+    <height>305</height>
    </rect>
   </property>
   <property name="windowTitle">
-   <string>Well_loader</string>
+   <string>Загрузка скважин</string>
   </property>
   <layout class="QGridLayout" name="gridLayout_14">
    <item row="0" column="0">
@@ -164,6 +164,47 @@
       </layout>
      </item>
      <item row="1" column="0">
+      <layout class="QHBoxLayout" name="duplicateLayout">
+       <item>
+        <widget class="QLabel" name="radiusLabel">
+         <property name="text">
+          <string>Радиус поиска дублей, м</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QSpinBox" name="spinBox_radius">
+         <property name="toolTip">
+          <string>Скважины за пределами радиуса исключаются даже при совпадении номера. Автоматическое обновление возможно в пределах 50 м и заданного радиуса.</string>
+         </property>
+         <property name="minimum">
+          <number>1</number>
+         </property>
+         <property name="maximum">
+          <number>1000000</number>
+         </property>
+         <property name="value">
+          <number>500</number>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QLabel" name="groupLabel">
+         <property name="text">
+          <string>Группировать скважины по</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QComboBox" name="comboBox_group">
+         <property name="toolTip">
+          <string>Столбец для сравнения и повторного применения решения. Чтобы сохранить его значения в базе, добавьте столбец в Optionally.</string>
+         </property>
+        </widget>
+       </item>
+      </layout>
+     </item>
+     <item row="2" column="0">
       <widget class="QDialogButtonBox" name="buttonBox">
        <property name="standardButtons">
         <set>QDialogButtonBox::Cancel|QDialogButtonBox::Ok</set>
