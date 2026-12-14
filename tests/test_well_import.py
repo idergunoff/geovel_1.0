@@ -7,7 +7,10 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from well_import import (
+    WellGroups,
     WellLookupIndex,
+    detect_group_column,
+    group_key,
     is_confident_match,
     parse_number,
     rank_well_candidates,
@@ -79,9 +82,81 @@ def test_nearby_plausible_candidate_with_different_name_requires_confirmation():
     assert requires_confirmation(candidate)
 
 
-def test_lookup_index_limits_search_and_keeps_far_exact_number():
+def test_lookup_index_excludes_far_exact_number():
     nearby = Well(1, "Соседняя", 10, 10)
     far_same_number = Well(2, "124", 5000, 5000)
     unrelated = Well(3, "Другая", 5000, 5000)
     index = WellLookupIndex([nearby, far_same_number, unrelated])
-    assert {well.id for well in index.candidates("124", 0, 0)} == {1, 2}
+    assert {well.id for well in index.candidates("124", 0, 0)} == {1}
+
+
+@pytest.mark.parametrize('radius, distance, expected', [
+    (500, 50, 'auto'), (500, 50.01, 'ask'), (500, 500, 'ask'), (500, 500.01, 'new'),
+    (500, 10000, 'new'), (25, 26, 'new'), (1000, 900, 'ask'),
+])
+def test_search_radius_is_a_hard_limit_before_review(radius, distance, expected):
+    well = Well(1, '124', -distance, 0)
+    index = WellLookupIndex([well], max_distance=radius)
+    found = list(index.candidates('124.0', 0, 0))
+    ranked = rank_well_candidates([well], '124.0', 0, 0, max_distance=radius)
+    assert found == [c.well for c in ranked]
+    assert ('new' if not ranked else 'ask' if requires_confirmation(ranked[0]) else 'auto') == expected
+
+
+def test_radius_is_circular_and_new_rows_are_indexed():
+    index = WellLookupIndex()
+    index.add(Well(1, '124', 300, 400))
+    index.add(Well(2, '124', 301, 400))
+    index.add(Well(3, '124', None, 400))
+    index.add(Well(4, '124', float('nan'), 400))
+    assert [w.id for w in index.candidates('124', 0, 0)] == [1]
+
+
+def test_similar_numbers_require_individual_review_only_nearby():
+    wells = [Well(1, '1234567891', 10, 0), Well(2, '1234567891', 51, 0), Well(3, '1234567890', 800, 0)]
+    index = WellLookupIndex(wells)
+    assert [w.id for w in index.candidates('1234567890', 0, 0)] == [1]
+    ranked = rank_well_candidates(wells, '1234567890', 0, 0)
+    assert [c.well.id for c in ranked] == [1]
+    assert requires_confirmation(ranked[0])
+
+
+@pytest.mark.parametrize('column', [
+    'Площадь', 'пл.', 'ЗАЛЕЖЬ', 'Название залежи', 'Месторождение', 'Поднятие', 'Структура',
+    'Участок', 'Объект', 'Area', 'Field', 'Deposit',
+])
+def test_auto_group_uses_first_recognized_heading(column):
+    assert detect_group_column(['X', 'Куст', column, 'Площадь']) == column
+    assert detect_group_column(['Куст', 'Скважина']) is None
+
+
+def test_group_matches_other_area_labels_unless_selected_label_is_present():
+    groups = WellGroups('Залежь')
+    groups.add(1, 'Площадь', 'пл. Северная')
+    well = Well(1, '124', 0, 0)
+    candidate = rank_well_candidates([well], '124', 10, 0, 'Северная', groups)[0]
+    assert (candidate.matched_category, candidate.matched_area) == ('Площадь', 'пл. Северная')
+    assert is_confident_match(candidate, 'Северная')
+    groups.add(1, 'Залежь', 'Южная')
+    candidate = rank_well_candidates([well], '124', 10, 0, 'Северная', groups)[0]
+    assert candidate.matched_category == 'Залежь'
+    assert requires_confirmation(candidate, 'Северная')
+
+
+def test_group_keys_and_numbered_deposits_stay_distinct():
+    assert group_key(' пл. СЕВЕРНАЯ ', 'Залежь') == group_key('Северная залежь', 'Залежь')
+    assert group_key('Северная 1', 'Залежь') != group_key('Северная 2', 'Залежь')
+    groups = WellGroups('Залежь')
+    groups.add(1, 'Площадь', 'Северная 1')
+    assert groups.best_match(1, 'Северная 2')[0] == 0
+
+
+def test_custom_column_and_disabled_grouping():
+    groups = WellGroups('Куст')
+    groups.add(1, 'Площадь', 'А')
+    assert groups.best_match(1, 'А') == (0, '', '')
+    groups.add(1, 'куст', 'А')
+    assert groups.best_match(1, 'А') == (1, 'куст', 'А')
+    disabled = WellGroups(None)
+    disabled.add(1, 'Площадь', 'А')
+    assert disabled.best_match(1, '') == (0, '', '')

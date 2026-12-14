@@ -2574,8 +2574,8 @@ def clean_dataframe(df):
         else:
             return value
 
-    cleaned_df = df.applymap(clean_value)
-    return cleaned_df
+    # DataFrame.map replaced applymap in pandas 2.1.
+    return df.map(clean_value) if hasattr(df, "map") else df.applymap(clean_value)
 
 
 def clear_horizontalLayout(h_l_widget):

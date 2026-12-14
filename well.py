@@ -1,3 +1,5 @@
+from html import escape
+
 import numpy as np
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import selectinload
@@ -9,12 +11,13 @@ from qt.add_boundary_dialog import *
 from qt.well_loader import *
 from velocity_model import update_list_binding
 from well_import import (
+    WellGroups,
     WellLookupIndex,
-    is_confident_match,
+    detect_group_column,
+    group_key,
     parse_number,
     rank_well_candidates,
     requires_confirmation,
-    normalize_text,
 )
 from well_deduplication import build_spatial_index, nearby_wells
 from core_description.presentation import CORE_COLOR, core_summary_html, load_core_intervals
@@ -135,6 +138,7 @@ def add_wells():
         return
 
     pd_wells = clean_dataframe(pd_wells)
+    pd_wells.columns = pd_wells.columns.map(str)
 
     WellLoader = QtWidgets.QDialog(MainWindow)
     ui_wl = Ui_WellLoader()
@@ -151,6 +155,11 @@ def add_wells():
         for i in pd_wells.columns:
             cmbx.addItem(i)
     ui_wl.lineEdit_empty.setText('-999')
+    detected = detect_group_column(pd_wells.columns)
+    ui_wl.comboBox_group.addItem(f'Авто — {detected or "без группировки"}', detected)
+    ui_wl.comboBox_group.addItem('Без группировки', None)
+    for column in pd_wells.columns:
+        ui_wl.comboBox_group.addItem(column, column)
 
     def add_well_layer():
         list_layers = [] if ui_wl.lineEdit_layers.text() == '' else ui_wl.lineEdit_layers.text().split('/')
@@ -175,18 +184,18 @@ def add_wells():
         empty_value = None if not empty_text else empty_text
         list_layers = [] if not ui_wl.lineEdit_layers.text() else ui_wl.lineEdit_layers.text().split('/')
         list_opt = [] if not ui_wl.lineEdit_opt.text() else ui_wl.lineEdit_opt.text().split('/')
-        area_column = next((column for column in list_opt if 'площад' in column.casefold() or 'area' in column.casefold()), None)
+        area_column = ui_wl.comboBox_group.currentData()
+        radius = ui_wl.spinBox_radius.value()
 
         # One initial read replaces database queries for every spreadsheet row.
         all_wells = session.query(Well).all()
-        well_index = WellLookupIndex(all_wells)
+        well_index = WellLookupIndex(all_wells, max_distance=radius)
         all_options = session.query(WellOptionally).all()
-        areas_by_well = {}
+        areas_by_well = WellGroups(area_column)
         option_keys = set()
         for option in all_options:
             option_keys.add((option.well_id, option.option, option.value))
-            if 'площад' in option.option.casefold() or 'area' in option.option.casefold():
-                areas_by_well.setdefault(option.well_id, []).append(option.value)
+            areas_by_well.add(option.well_id, option.option, option.value)
         boundary_keys = {
             (boundary.well_id, boundary.title)
             for boundary in session.query(Boundary).filter(Boundary.title.in_(list_layers)).all()
@@ -197,45 +206,49 @@ def add_wells():
                 return False
             return empty_value is None or str(value).strip() != empty_value
 
-        def ask_about_candidate(imported_name, x, y, area, candidate):
+        def ask_about_candidate(imported_name, x, y, area, candidate, allow_bulk):
             well = candidate.well
-            if area:
-                database_area = candidate.matched_area or 'не указана'
-                area_line = (
-                    f'\nПлощадь из файла: «{area}»'
-                    f'\nПлощадь в базе: «{database_area}»'
-                )
-            else:
-                area_line = '\nПлощадь из файла: не указана'
-            message = (
-                f'Возможный дубль скважины «{imported_name}» ({x:.2f}; {y:.2f}).{area_line}\n\n'
-                f'В базе: «{well.name}» ({well.x_coord:.2f}; {well.y_coord:.2f})\n'
-                f'Расстояние: {candidate.distance:.1f} м; сходство номера/названия: '
-                f'{candidate.name_similarity:.0%}; площади: {candidate.area_similarity:.0%}.\n\n'
-                'Обновить найденную скважину?\n'
-                '«Нет» — создать новую, «Отмена» — пропустить строку.'
+            rows = [('Скважина', imported_name, well.name)]
+            if area_column:
+                rows.extend([
+                    ('Категория', area_column, candidate.matched_category),
+                    ('Значение', area, candidate.matched_area),
+                ])
+            rows.extend([('X', f'{x:.2f}', f'{well.x_coord:.2f}'), ('Y', f'{y:.2f}', f'{well.y_coord:.2f}')])
+            comparison = ''.join(
+                f'<tr><td>{label}</td><td>{escape(source or "—")}</td><td>{escape(stored or "—")}</td></tr>'
+                for label, source, stored in rows
             )
             dialog = QMessageBox(WellLoader)
-            # Do not use QMessageBox.exec_(): together with the old modal
-            # WellLoader it prevented interaction with every other application
-            # window while a large import was being reviewed.
+            # Other windows must remain accessible while reviewing a large import.
             dialog.setWindowModality(Qt.NonModal)
-            dialog.setWindowTitle('Проверка возможного дубля')
+            dialog.setWindowTitle('Возможный дубль скважины')
             dialog.setIcon(QMessageBox.Question)
-            dialog.setText(message)
-            dialog.setStandardButtons(QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel)
-            dialog.setDefaultButton(QMessageBox.Yes)
-            apply_to_area = QtWidgets.QCheckBox(
-                f'Применить это решение ко всем скважинам площади «{area}»'
+            dialog.setTextFormat(Qt.RichText)
+            dialog.setText(
+                '<table cellpadding="4"><tr><th>Параметр</th><th>Из файла</th><th>В базе</th></tr>'
+                f'{comparison}</table><p>Расстояние между скважинами <b>{candidate.distance:.1f} м</b></p>'
             )
-            apply_to_area.setEnabled(bool(area))
-            dialog.setCheckBox(apply_to_area)
+            dialog.setStandardButtons(QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel)
+            dialog.button(QMessageBox.Yes).setText('Обновить')
+            dialog.button(QMessageBox.No).setText('Создать новую')
+            dialog.button(QMessageBox.Cancel).setText('Пропустить')
+            dialog.setDefaultButton(QMessageBox.Yes)
+            apply_to_group = None
+            if allow_bulk:
+                apply_to_group = QtWidgets.QCheckBox(
+                    f'Применить к остальным совпадениям по номеру\n'
+                    f'в группе «{area_column}» = «{area}»'
+                )
+                dialog.setCheckBox(apply_to_group)
             decision_loop = QtCore.QEventLoop(dialog)
             dialog.finished.connect(decision_loop.quit)
             dialog.show()
             decision_loop.exec_()
             decision = dialog.result()
-            return decision, apply_to_area.isChecked() and bool(area)
+            remember = apply_to_group is not None and apply_to_group.isChecked()
+            dialog.deleteLater()
+            return decision, remember
 
         n_new = n_update = n_skipped = 0
         errors = []
@@ -271,36 +284,34 @@ def add_wells():
                             parsed_layers[layer] = parse_number(row[layer], field=f'граница «{layer}»')
 
                     possible_wells = well_index.candidates(name, x, y)
-                    candidates = rank_well_candidates(possible_wells, name, x, y, area, areas_by_well)
-                    curr_well = (
-                        candidates[0].well
-                        if candidates and is_confident_match(candidates[0], area)
-                        else None
+                    candidates = rank_well_candidates(
+                        possible_wells, name, x, y, area, areas_by_well, max_distance=radius
                     )
-                    if candidates and curr_well is None and requires_confirmation(candidates[0], area):
-                        print(
-                            f'[Импорт скважин] Строка {position + 1}: требуется решение пользователя; '
-                            f'«{name}» ↔ «{candidates[0].well.name}», расстояние '
-                            f'{candidates[0].distance:.1f} м',
-                            flush=True,
-                        )
-                        area_key = normalize_text(area)
-                        decision = area_decisions.get(area_key) if area_key else None
-                        if decision is not None:
+                    candidate = candidates[0] if candidates else None
+                    curr_well = candidate.well if candidate else None
+                    if candidate and requires_confirmation(candidate, area):
+                        # Similar identifiers always need an individual decision.
+                        area_key = group_key(area, area_column) if area and candidate.name_similarity == 1.0 else ''
+                        decision = area_decisions.get(area_key)
+                        if decision is None:
                             print(
-                                f'[Импорт скважин] Строка {position + 1}: для площади «{area}» '
-                                f'автоматически применено ранее выбранное решение',
+                                f'[Импорт скважин] Строка {position + 1}: проверка «{name}» и '
+                                f'«{candidate.well.name}», расстояние {candidate.distance:.1f} м',
                                 flush=True,
                             )
-                        else:
-                            decision, apply_to_area = ask_about_candidate(name, x, y, area, candidates[0])
-                            if apply_to_area and decision in (QMessageBox.Yes, QMessageBox.No):
+                            decision, remember = ask_about_candidate(name, x, y, area, candidate, bool(area_key))
+                            if remember and decision in (QMessageBox.Yes, QMessageBox.No):
                                 area_decisions[area_key] = decision
-                        if decision == QMessageBox.Cancel:
+                        else:
+                            print(
+                                f'[Импорт скважин] Строка {position + 1}: применено решение для группы '
+                                f'«{area_column}» = «{area}»', flush=True,
+                            )
+                        if decision == QMessageBox.No:
+                            curr_well = None
+                        elif decision != QMessageBox.Yes:
                             n_skipped += 1
                             continue
-                        if decision == QMessageBox.Yes:
-                            curr_well = candidates[0].well
 
                     if curr_well is None:
                         curr_well = Well(name=name, x_coord=x, y_coord=y, alt=alt)
@@ -329,8 +340,7 @@ def add_wells():
                         if key not in option_keys:
                             session.add(WellOptionally(well_id=curr_well.id, option=option, value=value))
                             option_keys.add(key)
-                            if 'площад' in option.casefold() or 'area' in option.casefold():
-                                areas_by_well.setdefault(curr_well.id, []).append(value)
+                            areas_by_well.add(curr_well.id, option, value)
                 except (TypeError, ValueError, OverflowError) as error:
                     n_skipped += 1
                     errors.append(f'строка {position + 1}: {error}')
